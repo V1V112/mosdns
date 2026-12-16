@@ -129,6 +129,7 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 	RegisterSystemAPI(m.httpMux, m) // For self-restart
 	RegisterUpstreamAPI(m.httpMux)
 	RegisterListPluginsAPI(m.httpMux, m)
+	registerCacheAPI(m.httpMux, m)
 
 	// Start http api server
 	if httpAddr := cfg.API.HTTP; len(httpAddr) > 0 {

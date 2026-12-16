@@ -1707,52 +1707,56 @@ func (c *Cache) persistDumpLocked(allowClosed, flushLocked bool) error {
 	return nil
 }
 
+var errCacheClosing = errors.New("cache is shutting down")
+
+// FlushCache invalidates live entries and any in-flight writes made against
+// the old generation, then persists the empty cache when a dump is configured.
+func (c *Cache) FlushCache() error {
+	c.logger.Info("flushing cache via api")
+	if c.lifecycleCtx.Err() != nil {
+		return errCacheClosing
+	}
+	defer c.notifyActiveScheduler()
+	dumpConfigured := len(c.args.DumpFile) > 0
+	// Ordinary dumps also acquire dumpMu before flushMu.
+	if dumpConfigured {
+		c.dumpMu.Lock()
+		defer c.dumpMu.Unlock()
+	}
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+	if c.lifecycleCtx.Err() != nil {
+		return errCacheClosing
+	}
+	c.refreshEpoch.Add(1)
+	c.backend.Flush()
+	c.clearRuntimeViews(nil)
+	c.updatedKey.Store(0)
+	if dumpConfigured {
+		if err := c.persistDumpLocked(false, true); err != nil {
+			c.logger.Error("failed to dump cache after flushing", zap.Error(err))
+			return fmt.Errorf("cache was flushed but the empty dump could not be persisted: %w", err)
+		}
+	}
+	return nil
+}
+
 func (c *Cache) Api() *chi.Mux {
 	r := chi.NewRouter()
 
 	flushCache := coremain.WithAsyncGC(func(w http.ResponseWriter, req *http.Request) {
-		c.logger.Info("flushing cache via api")
-		if c.lifecycleCtx.Err() != nil {
-			http.Error(w, "cache is shutting down", http.StatusServiceUnavailable)
-			return
-		}
-		dumpConfigured := len(c.args.DumpFile) > 0
-		// Keep the global order dumpMu -> flushMu. Ordinary dumps take the same
-		// order with flushMu held for reading while they snapshot the backend.
-		if dumpConfigured {
-			c.dumpMu.Lock()
-		}
-		c.flushMu.Lock()
-		if c.lifecycleCtx.Err() != nil {
-			c.flushMu.Unlock()
-			if dumpConfigured {
-				c.dumpMu.Unlock()
+		if err := c.FlushCache(); err != nil {
+			switch {
+			case errors.Is(err, errCacheClosing):
+				http.Error(w, errCacheClosing.Error(), http.StatusServiceUnavailable)
+			default:
+				http.Error(w, "cache was flushed but the empty dump could not be persisted", http.StatusInternalServerError)
 			}
-			http.Error(w, "cache is shutting down", http.StatusServiceUnavailable)
-			return
-		}
-		c.refreshEpoch.Add(1)
-		c.backend.Flush()
-		c.clearRuntimeViews(nil)
-		c.updatedKey.Store(0)
-		var dumpErr error
-		if dumpConfigured {
-			dumpErr = c.persistDumpLocked(false, true)
-		}
-		c.flushMu.Unlock()
-		if dumpConfigured {
-			c.dumpMu.Unlock()
-		}
-		c.notifyActiveScheduler()
-
-		if dumpErr != nil {
-			c.logger.Error("failed to dump cache after flushing", zap.Error(dumpErr))
-			http.Error(w, "cache was flushed but the empty dump could not be persisted", http.StatusInternalServerError)
 			return
 		}
 
 		w.WriteHeader(http.StatusOK)
-		if dumpConfigured {
+		if c.args.DumpFile != "" {
 			_, _ = w.Write([]byte("Cache flushed and the empty dump was persisted.\n"))
 		} else {
 			_, _ = w.Write([]byte("Cache flushed.\n"))

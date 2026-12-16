@@ -15,7 +15,7 @@
  *
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
- */ 
+ */
 
 package fastforward
 
@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"time"
 
@@ -260,7 +261,9 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 			if u == nil {
 				return nil, fmt.Errorf("cannot find upstream by tag %s", tag)
 			}
-			us = append(us, u)
+			if !slices.Contains(us, u) {
+				us = append(us, u)
+			}
 		}
 	}
 	var execFunc sequence.ExecutableFunc = func(ctx context.Context, qCtx *query_context.Context) error {
@@ -281,16 +284,13 @@ func (f *Forward) Close() error {
 	return nil
 }
 
-// ===============================================================================
-// ===== VVVV  The only modified function is `exchange` below. VVVV =====
-// ===============================================================================
-
 func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us []*upstreamWrapper) (*dns.Msg, error) {
 	if len(us) == 0 {
 		return nil, errors.New("no upstream to exchange")
 	}
 
-	queryPayload, err := pool.PackBuffer(qCtx.Q())
+	query := qCtx.Q()
+	queryPayload, err := pool.PackBuffer(query)
 	if err != nil {
 		return nil, err
 	}
@@ -300,9 +300,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	if concurrent <= 0 {
 		concurrent = 1
 	}
-	if concurrent > maxConcurrentQueries {
-		concurrent = maxConcurrentQueries
-	}
+	concurrent = min(concurrent, maxConcurrentQueries, len(us))
 
 	type res struct {
 		r   *dns.Msg
@@ -313,12 +311,8 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	done := make(chan struct{})
 	defer close(done)
 
-	// --- MODIFICATION START ---
-	// Variables to store the best available "fallback" results according to priority.
-	var lastSuccessOrNXRes *dns.Msg // Priority 2: Stores NOERROR or NXDOMAIN responses.
-	var lastOtherRes *dns.Msg       // Priority 3: Stores other responses like SERVFAIL.
-	var lastError error              // Priority 4: Stores the first encountered network error.
-	// --- MODIFICATION END ---
+	var fallbackResp, otherResp *dns.Msg
+	var firstErr error
 
 	r := rand.Intn(len(us))
 	for i := 0; i < concurrent; i++ {
@@ -330,7 +324,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			upstreamTimeout = queryTimeout
 		}
 
-		go func(uqid uint32, question dns.Question) {
+		go func() {
 			defer pool.ReleaseBuf(qc)
 			// On timeout, drop the connection that carried the query (not the
 			// whole upstream), so a stale connection is re-dialed.
@@ -339,9 +333,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 
 			var r *dns.Msg
 			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
-			if err != nil {
-				// Skip logging "context deadline exceeded"
-			} else {
+			if err == nil {
 				r = new(dns.Msg)
 				err = r.Unpack(*respPayload)
 				pool.ReleaseBuf(respPayload)
@@ -353,7 +345,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			case resChan <- res{r: r, err: err}:
 			case <-done:
 			}
-		}(qCtx.Id(), qCtx.QQuestion())
+		}()
 	}
 
 	for i := 0; i < concurrent; i++ {
@@ -361,66 +353,89 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		case res := <-resChan:
 			r, err := res.r, res.err
 
-			// --- MODIFICATION START ---
 			if err != nil {
-				if lastError == nil { // Record the first network error encountered.
-					lastError = err
+				if firstErr == nil {
+					firstErr = err
 				}
-				continue // Move to the next result.
+				continue
 			}
 
-			// Priority 1: A response with an IP address is always the best. Return immediately.
-			if len(r.Answer) > 0 {
-				for _, ans := range r.Answer {
-					if a, ok := ans.(*dns.A); ok && len(a.A) > 0 {
-						return r, nil
-					}
-					if aaaa, ok := ans.(*dns.AAAA); ok && len(aaaa.AAAA) > 0 {
-						return r, nil
-					}
-				}
+			if len(query.Question) == 1 && answersQuestion(r, query.Question[0]) {
+				return r, nil
 			}
 
-			// If no IP, classify and store other valid responses for later decision.
-			// Priority 2: A definitive response (NOERROR or NXDOMAIN).
+			// Keep the existing fallback order when no upstream returns a positive answer.
 			if r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError {
-				if lastSuccessOrNXRes == nil {
-					lastSuccessOrNXRes = r
+				if fallbackResp == nil {
+					fallbackResp = r
 				}
-			} else { // Priority 3: Other responses like SERVFAIL, REFUSED, etc.
-				if lastOtherRes == nil {
-					lastOtherRes = r
-				}
+			} else if otherResp == nil {
+				otherResp = r
 			}
-			// --- MODIFICATION END ---
 
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		}
 	}
 
-	// --- MODIFICATION START ---
-	// After all concurrent queries are done, return the best result we found based on priority.
-	if lastSuccessOrNXRes != nil {
-		return lastSuccessOrNXRes, nil
+	if fallbackResp != nil {
+		return fallbackResp, nil
 	}
-	if lastOtherRes != nil {
-		return lastOtherRes, nil
+	if otherResp != nil {
+		return otherResp, nil
 	}
-	if lastError != nil {
-		// Priority 4: If all we got were network errors, propagate the first error up.
-		return nil, lastError
+	if firstErr != nil {
+		return nil, firstErr
 	}
 
-	// Fallback: This case should be rare but is more informative than returning `nil, nil`.
 	return nil, errors.New("all upstreams failed or returned no usable response")
-	// --- MODIFICATION END ---
 }
 
-// ===============================================================================
-// ===== ^^^^ The only modified function is `exchange` above. ^^^^ =====
-// ===============================================================================
-
+func answersQuestion(resp *dns.Msg, question dns.Question) bool {
+	if !resp.Response || resp.Truncated || resp.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	var aliases map[string]string
+	var otherOwners map[string]struct{}
+	for _, rr := range resp.Answer {
+		h := rr.Header()
+		if question.Qclass != dns.ClassANY && question.Qclass != h.Class {
+			continue
+		}
+		if cname, ok := rr.(*dns.CNAME); ok {
+			if aliases == nil {
+				aliases = make(map[string]string)
+			}
+			aliases[dns.CanonicalName(h.Name)] = dns.CanonicalName(cname.Target)
+		}
+		if question.Qtype != h.Rrtype && question.Qtype != dns.TypeANY {
+			continue
+		}
+		if h.Rdlength == 0 && (h.Rrtype == dns.TypeA || h.Rrtype == dns.TypeAAAA) {
+			continue
+		}
+		if strings.EqualFold(question.Name, h.Name) {
+			return true
+		}
+		if otherOwners == nil {
+			otherOwners = make(map[string]struct{})
+		}
+		otherOwners[dns.CanonicalName(h.Name)] = struct{}{}
+	}
+	if len(otherOwners) == 0 {
+		return false
+	}
+	// Follow aliases in any answer order. Removing a hop also bounds loops.
+	for name := dns.CanonicalName(question.Name); aliases[name] != ""; {
+		target := aliases[name]
+		delete(aliases, name)
+		name = target
+		if _, ok := otherOwners[name]; ok {
+			return true
+		}
+	}
+	return false
+}
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {
 	args := new(Args)

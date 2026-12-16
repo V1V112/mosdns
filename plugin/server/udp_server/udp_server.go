@@ -64,6 +64,15 @@ type UdpServer struct {
 	closeOnce sync.Once
 }
 
+func (s *UdpServer) BeginFastCacheFlush() (clear func() error, resume func()) {
+	if s.fastCache == nil {
+		return nil, nil
+	}
+	resolveFastAccel(s.fastAccel)
+	s.fastCache.flushEpoch.Add(1)
+	return s.fastCache.clear, func() { s.fastCache.flushEpoch.Add(1) }
+}
+
 func (s *UdpServer) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
@@ -246,13 +255,14 @@ type fastHandler struct {
 }
 
 func (h *fastHandler) Handle(ctx context.Context, q *dns.Msg, meta server.QueryMeta, pack func(*dns.Msg) (*[]byte, error)) *[]byte {
+	epoch := h.fc.flushEpoch.Load()
 	meta.ClientAddr = meta.ClientAddr.Unmap()
 	payload := h.next.Handle(ctx, q, meta, pack)
 	cacheActive := h.explicitUserspace || h.fastAccel == nil || h.fastAccel.active()
 
 	if (meta.PreFastFlags & asyncRefreshMark) != 0 {
 		if cacheActive && payload != nil && q.Opcode == dns.OpcodeQuery && len(q.Question) > 0 {
-			h.fc.Store(*payload, true)
+			h.fc.store(*payload, true, epoch)
 		}
 		if payload != nil && h.releasePayload != nil {
 			h.releasePayload(payload)
@@ -268,7 +278,7 @@ func (h *fastHandler) Handle(ctx context.Context, q *dns.Msg, meta server.QueryM
 	}
 
 	if payload != nil && (meta.PreFastFlags&(1<<30)) == 0 && q.Opcode == dns.OpcodeQuery && len(q.Question) > 0 {
-		h.fc.Store(*payload, false)
+		h.fc.store(*payload, false, epoch)
 	}
 	return payload
 }

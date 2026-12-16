@@ -28,6 +28,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
+	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -540,6 +541,18 @@ func (p *NftAdd) packLpmKey(prefix netip.Prefix) []byte {
 		}
 	}
 	return key
+}
+
+func (p *NftAdd) FlushCache() error {
+	p.ebpfMu.Lock()
+	defer p.ebpfMu.Unlock()
+	if p.ebpfRT == nil {
+		return nil
+	}
+	if err := utils.ClearEBPFFastDNSCache(p.ebpfRT.objs.FastDnsCache); err != nil {
+		return fmt.Errorf("clear kernel DNS cache: %w", err)
+	}
+	return nil
 }
 
 func (p *NftAdd) setupEbpf(ipSet *netipx.IPSet) error {

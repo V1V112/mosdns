@@ -3,13 +3,16 @@ package udp_server
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 )
@@ -170,7 +173,14 @@ func newFastCacheTable(size int) (*fastCacheTable, error) {
 
 type fastKernelMap interface {
 	Put(key, value any) error
+	Clear() error
 	Close() error
+}
+
+type pinnedFastKernelMap struct{ *ebpf.Map }
+
+func (m pinnedFastKernelMap) Clear() error {
+	return utils.ClearEBPFFastDNSCache(m.Map)
 }
 
 type fastCacheDeps struct {
@@ -195,7 +205,7 @@ func defaultFastCacheDeps() fastCacheDeps {
 					valueSize,
 				)
 			}
-			return m, nil
+			return pinnedFastKernelMap{m}, nil
 		},
 		now:     time.Now,
 		bootNow: getBootTimeNano,
@@ -206,6 +216,7 @@ type fastKernelUpdate struct {
 	hash     uint32
 	value    eBpfCacheVal
 	priority bool
+	epoch    uint64
 }
 
 type fastCache struct {
@@ -216,6 +227,8 @@ type fastCache struct {
 	kernelActive    atomic.Bool
 	updates         chan fastKernelUpdate
 	reloadKernel    chan struct{}
+	flushKernel     chan chan error
+	flushEpoch      atomic.Uint64 // An odd epoch pauses lookups and writes while clearing.
 
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -262,6 +275,7 @@ func newFastCacheWithDeps(mode resolvedFastCacheMode, logger *zap.Logger, deps f
 	if mode.kernel {
 		fc.updates = make(chan fastKernelUpdate, fastCacheKernelQueueSize)
 		fc.reloadKernel = make(chan struct{}, 1)
+		fc.flushKernel = make(chan chan error)
 		fc.wg.Add(1)
 		go fc.kernelWriter()
 	}
@@ -288,6 +302,32 @@ func (fc *fastCache) stop() {
 	}
 	fc.closed.Store(true)
 	fc.cancel()
+}
+
+func (fc *fastCache) clear() error {
+	if fc.closed.Load() {
+		return fmt.Errorf("fast cache is shutting down")
+	}
+	if size := fc.localCapacity(); size != 0 {
+		table, err := newFastCacheTable(size)
+		if err != nil {
+			return fmt.Errorf("reset userspace table: %w", err)
+		}
+		fc.local.Store(table)
+		fc.localHasEntries.Store(false)
+	}
+	if !fc.kernelEnabled {
+		return nil
+	}
+	// Let the writer finish any current map update before deleting entries.
+	// Older queued updates are rejected by their epoch when the writer resumes.
+	reply := make(chan error, 1)
+	select {
+	case fc.flushKernel <- reply:
+	case <-fc.ctx.Done():
+		return fc.ctx.Err()
+	}
+	return <-reply
 }
 
 func (fc *fastCache) enableUserspace(size int) error {
@@ -384,7 +424,30 @@ func (fc *fastCache) kernelWriter() {
 			return
 		case <-fc.reloadKernel:
 			reset()
+		case reply := <-fc.flushKernel:
+			var err error
+			if m != nil {
+				err = m.Clear()
+			}
+			reset()
+			// The pinned map may have changed since the writer last opened it.
+			if fc.kernelActive.Load() {
+				fresh, loadErr := fc.deps.loadKernelMap()
+				if loadErr == nil {
+					err = errors.Join(err, fresh.Clear())
+					_ = fresh.Close()
+				} else if !errors.Is(loadErr, os.ErrNotExist) {
+					err = errors.Join(err, loadErr)
+				}
+			}
+			if err != nil {
+				err = fmt.Errorf("clear kernel table: %w", err)
+			}
+			reply <- err
 		case update := <-fc.updates:
+			if update.epoch&1 != 0 || update.epoch != fc.flushEpoch.Load() || !fc.kernelActive.Load() {
+				continue
+			}
 			now := fc.deps.now()
 			if m == nil && (nextAttempt.IsZero() || !now.Before(nextAttempt)) {
 				loaded, err := fc.deps.loadKernelMap()
@@ -520,6 +583,10 @@ func (fc *fastCache) lookupLocal(hash uint32, question []byte) *fastCacheItem {
 	if fc == nil {
 		return nil
 	}
+	epoch := fc.flushEpoch.Load()
+	if epoch&1 != 0 {
+		return nil
+	}
 	t := fc.local.Load()
 	if t == nil {
 		return nil
@@ -527,15 +594,14 @@ func (fc *fastCache) lookupLocal(hash uint32, question []byte) *fastCacheItem {
 	group := &t.groups[uint64(hash)&t.mask]
 	for i := 0; i < fastCacheAssoc; i++ {
 		item := group[i].Load()
-		if item != nil && item.hash == hash && equalFastQuestion(item.question, question) {
+		if item != nil && item.hash == hash && equalFastQuestion(item.question, question) && fc.flushEpoch.Load() == epoch {
 			return item
 		}
 	}
 	return nil
 }
 
-func (fc *fastCache) storeLocal(item *fastCacheItem, now int64, priority bool) {
-	t := fc.local.Load()
+func (t *fastCacheTable) store(item *fastCacheItem, now int64, priority bool) {
 	if t == nil || item == nil {
 		return
 	}
@@ -616,11 +682,16 @@ func acquireFastCacheWriteGuardWithYield(guard *atomic.Uint32, priority bool, yi
 	}
 }
 
-func (fc *fastCache) Store(resp []byte, priority bool) {
-	if fc == nil || fc.closed.Load() || len(resp) <= 16 || len(resp) > 512 {
+func (fc *fastCache) store(resp []byte, priority bool, epoch uint64) {
+	if fc == nil || fc.closed.Load() || epoch&1 != 0 || len(resp) <= 16 || len(resp) > 512 {
 		return
 	}
+	// Capture the table before checking the epoch. A concurrent flush can only
+	// replace this table, so an old response cannot reach the replacement.
 	local := fc.local.Load()
+	if epoch != fc.flushEpoch.Load() {
+		return
+	}
 	kernelActive := fc.kernelEnabled && fc.kernelActive.Load()
 	if !kernelActive && local == nil {
 		return
@@ -640,6 +711,7 @@ func (fc *fastCache) Store(resp []byte, priority bool) {
 			hash:     calcFNV1a(question),
 			value:    value,
 			priority: priority,
+			epoch:    epoch,
 		})
 		return
 	}
@@ -657,12 +729,12 @@ func (fc *fastCache) Store(resp []byte, priority bool) {
 			Len: uint16(len(bakedResp)),
 		}
 		copy(value.Data[:], bakedResp)
-		fc.enqueueKernel(fastKernelUpdate{hash: hash, value: value, priority: priority})
+		fc.enqueueKernel(fastKernelUpdate{hash: hash, value: value, priority: priority, epoch: epoch})
 	}
 
-	if fc.local.Load() != nil {
+	if local != nil {
 		now := fc.deps.now()
-		fc.storeLocal(&fastCacheItem{
+		local.store(&fastCacheItem{
 			hash:     hash,
 			resp:     bakedResp,
 			question: question,

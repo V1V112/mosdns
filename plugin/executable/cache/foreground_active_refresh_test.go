@@ -11,6 +11,42 @@ import (
 	"github.com/miekg/dns"
 )
 
+func TestSequenceFlushesInlineCache(t *testing.T) {
+	calls := 0
+	upstream := sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+		calls++
+		qCtx.SetResponse(testAResponse(t, qCtx.Q(), "192.0.2.1", 60))
+		return nil
+	})
+	m := coremain.NewTestMosdnsWithPlugins(map[string]any{"upstream": upstream})
+	flow, err := sequence.NewSequence(coremain.NewBP("inline-cache", m), []sequence.RuleArgs{
+		{Exec: []any{"cache 32", "$upstream"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer flow.Close()
+	query := func() {
+		t.Helper()
+		q := newTestQuery("inline-cache.example.", dns.TypeA, dns.ClassINET, true)
+		if err := flow.Exec(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query()
+	query()
+	if calls != 1 {
+		t.Fatalf("upstream calls before flush = %d, want 1", calls)
+	}
+	if err := flow.FlushCache(); err != nil {
+		t.Fatal(err)
+	}
+	query()
+	if calls != 2 {
+		t.Fatalf("upstream calls after flush = %d, want 2", calls)
+	}
+}
+
 func TestPreviewActiveRefreshHitWeightDoesNotConsumeSample(t *testing.T) {
 	qCtx := newTestQuery("deferred-fast-sample.example.", dns.TypeA, dns.ClassINET, true)
 	qCtx.SetFastCacheHits(7)

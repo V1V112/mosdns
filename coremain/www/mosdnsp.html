@@ -2122,17 +2122,10 @@
             createApiAction('flush-rules-btn', ruleListPaths, '【危险操作】确定清空所有分流规则吗?', '分流规则已清空。');
             getById('flush-cache-btn').addEventListener('click', async () => {
                 if (!confirm('确定清空全部缓存吗?')) return;
-                const cacheTags = usingDiscoveredCaches
-                    ? [...new Set(cacheOrder.map(key => cacheConfig[key].default))]
-                    : [coreMode === 'B' ? 'cache_all_noleak' : 'cache_all'];
                 try {
-                    for (const cacheTag of cacheTags) {
-                        const path = `/plugins/${encodeURIComponent(cacheTag)}/flush`;
-                        const response = await fetch(path, { method: 'POST' });
-                        if (!response.ok) {
-                            const errorText = await response.text();
-                            throw new Error(`清空缓存失败于 ${path}: ${errorText || response.statusText}`);
-                        }
+                    const response = await fetch('/api/v1/cache/flush', { method: 'POST' });
+                    if (!response.ok) {
+                        throw new Error((await response.text()).trim() || `清空缓存失败 (${response.status})`);
                     }
                     showToast('全部缓存已清空，正在刷新数据...', 'success');
                     await refreshData(false, true);

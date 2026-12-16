@@ -21,6 +21,7 @@ package sequence
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -66,6 +67,20 @@ func (s *Sequence) Close() error {
 		closePlugin(plugin)
 	}
 	return nil
+}
+
+// FlushCache visits only the caches owned by this sequence. The core flushes
+// tagged plugins directly, including any referenced by multiple sequences.
+func (s *Sequence) FlushCache() error {
+	var failures []error
+	for i, plugin := range s.anonymousPlugins {
+		if flusher, ok := plugin.(coremain.CacheFlusher); ok {
+			if err := flusher.FlushCache(); err != nil {
+				failures = append(failures, fmt.Errorf("anonymous plugin %d: %w", i+1, err))
+			}
+		}
+	}
+	return errors.Join(failures...)
 }
 
 type Args = []RuleArgs

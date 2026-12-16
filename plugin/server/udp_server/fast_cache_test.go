@@ -247,7 +247,7 @@ func TestFastCacheStoreCopiesAndChecksQuestion(t *testing.T) {
 
 	wire, _ := testFastCacheResponse(t, 1, "Example.COM.", 60)
 	original := append([]byte(nil), wire...)
-	fc.Store(wire, false)
+	fc.store(wire, false, 0)
 	for i := range wire {
 		wire[i] = 0
 	}
@@ -413,7 +413,7 @@ func TestUserspaceFastCacheAggregatesHitsAcrossRefreshReplacement(t *testing.T) 
 	}
 
 	response, _ := testFastCacheResponse(t, 1, "aggregate.example.", 60)
-	fc.Store(response, false)
+	fc.store(response, false, 0)
 	for i := 0; i < 3; i++ {
 		if action, hits := query(); action != server.FastActionReply || hits != 0 {
 			t.Fatalf("fresh hit %d returned action=%d hits=%d", i, action, hits)
@@ -425,7 +425,7 @@ func TestUserspaceFastCacheAggregatesHitsAcrossRefreshReplacement(t *testing.T) 
 	}
 
 	updated, _ := testFastCacheResponse(t, 2, "aggregate.example.", 60)
-	fc.Store(updated, true)
+	fc.store(updated, true, 0)
 	for i := 0; i < 2; i++ {
 		if action, _ := query(); action != server.FastActionReply {
 			t.Fatalf("post-refresh hit %d returned action=%d", i, action)
@@ -445,12 +445,10 @@ func TestStoreLocalConcurrentSameQuestionUsesOneWay(t *testing.T) {
 	}
 	hash := calcFNV1a(question)
 
-	fc := &fastCache{}
 	table, err := newFastCacheTable(fastCacheAssoc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc.local.Store(table)
 	const writers = 64
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -459,7 +457,7 @@ func TestStoreLocalConcurrentSameQuestionUsesOneWay(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			fc.storeLocal(&fastCacheItem{
+			table.store(&fastCacheItem{
 				hash: hash, question: question, resp: wire, expire: 100,
 			}, 1, false)
 		}()
@@ -489,7 +487,7 @@ func TestStoreLocalConcurrentSameQuestionUsesOneWay(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			fc.storeLocal(&fastCacheItem{
+			table.store(&fastCacheItem{
 				hash: hash, question: question, resp: wire, expire: 200,
 			}, 2, false)
 		}()
@@ -544,6 +542,12 @@ func TestPriorityUserspaceWriteWaitsPastOrdinaryGuardBudget(t *testing.T) {
 type fakeFastKernelMap struct {
 	updates chan fastKernelUpdate
 	closed  atomic.Bool
+	clears  atomic.Uint32
+}
+
+func (m *fakeFastKernelMap) Clear() error {
+	m.clears.Add(1)
+	return nil
 }
 
 func (m *fakeFastKernelMap) Put(key, value any) error {
@@ -572,7 +576,7 @@ func TestKernelModeDoesNotRetainUserspaceResponse(t *testing.T) {
 	defer fc.Close()
 
 	wire, _ := testFastCacheResponse(t, 7, "kernel.example.", 60)
-	fc.Store(wire, false)
+	fc.store(wire, false, 0)
 	select {
 	case update := <-m.updates:
 		if update.value.Len != uint16(len(wire)) {
@@ -606,7 +610,7 @@ func TestInactiveKernelLandingDoesNotWriteSharedMap(t *testing.T) {
 
 	wire, _ := testFastCacheResponse(t, 8, "inactive-kernel.example.", 60)
 	fc.setKernelActive(false)
-	fc.Store(wire, false)
+	fc.store(wire, false, 0)
 	select {
 	case <-m.updates:
 		t.Fatal("inactive kernel landing wrote the shared map")
@@ -614,10 +618,66 @@ func TestInactiveKernelLandingDoesNotWriteSharedMap(t *testing.T) {
 	}
 
 	fc.setKernelActive(true)
-	fc.Store(wire, false)
+	fc.store(wire, false, 0)
 	select {
 	case <-m.updates:
 	case <-time.After(time.Second):
 		t.Fatal("reactivated kernel landing did not write the shared map")
+	}
+}
+
+func TestFlushFastCacheRejectsOldResponsesAndQueuedKernelWrites(t *testing.T) {
+	m := &fakeFastKernelMap{updates: make(chan fastKernelUpdate, 4)}
+	deps := testFastCacheDeps(time.Unix(1000, 0))
+	deps.loadKernelMap = func() (fastKernelMap, error) { return m, nil }
+	fc, err := newFastCacheWithDeps(resolvedFastCacheMode{kernel: true, userspace: true, userspaceSize: 16}, zap.NewNop(), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	server := &UdpServer{fastCache: fc}
+	oldWire, _ := testFastCacheResponse(t, 1, "old.example.", 60)
+	oldQuestion, _ := fastQuestionWire(oldWire)
+	oldHash := calcFNV1a(oldQuestion)
+	oldEpoch := fc.flushEpoch.Load()
+	fc.store(oldWire, false, oldEpoch)
+	select {
+	case <-m.updates:
+	case <-time.After(time.Second):
+		t.Fatal("initial kernel update did not arrive")
+	}
+	if fc.lookupLocal(oldHash, oldQuestion) == nil {
+		t.Fatal("initial userspace entry is missing")
+	}
+
+	clear, resume := server.BeginFastCacheFlush()
+	if fc.lookupLocal(oldHash, oldQuestion) != nil {
+		t.Fatal("userspace lookup found an answer while flushing")
+	}
+	clearErr := clear()
+	resume()
+	if clearErr != nil || m.clears.Load() == 0 {
+		t.Fatalf("kernel clear was not completed: %v", clearErr)
+	}
+	fc.store(oldWire, false, oldEpoch)
+	fc.enqueueKernel(fastKernelUpdate{hash: oldHash, epoch: oldEpoch})
+	if fc.lookupLocal(oldHash, oldQuestion) != nil {
+		t.Fatal("an old response repopulated the userspace table after the flush")
+	}
+
+	newWire, _ := testFastCacheResponse(t, 2, "new.example.", 60)
+	newQuestion, _ := fastQuestionWire(newWire)
+	newHash := calcFNV1a(newQuestion)
+	fc.store(newWire, false, fc.flushEpoch.Load())
+	if fc.lookupLocal(newHash, newQuestion) == nil {
+		t.Fatal("userspace cache did not accept an answer after the flush")
+	}
+	select {
+	case update := <-m.updates:
+		if update.hash != newHash {
+			t.Fatal("kernel cache published an update from before the flush")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new kernel update did not arrive")
 	}
 }
