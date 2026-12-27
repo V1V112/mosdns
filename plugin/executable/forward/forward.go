@@ -157,6 +157,7 @@ var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 
 type Forward struct {
 	args *Args
+	tag  string
 
 	logger       *zap.Logger
 	us           []*upstreamWrapper
@@ -180,6 +181,7 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 
 	f := &Forward{
 		args:         args,
+		tag:          opt.MetricsTag,
 		logger:       opt.Logger,
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
@@ -277,12 +279,25 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 			}
 		}
 	}
-	var execFunc sequence.ExecutableFunc = func(ctx context.Context, qCtx *query_context.Context) error {
-		_, err := f.exchange(ctx, qCtx, us)
-		return err
+	configs := make([]coremain.UpstreamOverrideConfig, 0, len(us))
+	for _, u := range us {
+		configs = append(configs, coremain.UpstreamOverrideConfig{Tag: u.cfg.Tag, Addr: u.cfg.Addr, Enabled: true, ECS: u.cfg.ECS})
 	}
-	return execFunc, nil
+	return &configuredForward{forward: f, upstreams: us, policy: coremain.DirectForwardECSPolicy(f.tag, configs)}, nil
 }
+
+type configuredForward struct {
+	forward   *Forward
+	upstreams []*upstreamWrapper
+	policy    *coremain.ForwardECSPolicy
+}
+
+func (f *configuredForward) Exec(ctx context.Context, qCtx *query_context.Context) error {
+	_, err := f.forward.exchange(ctx, qCtx, f.upstreams)
+	return err
+}
+
+func (f *configuredForward) DirectECSPolicy() *coremain.ForwardECSPolicy { return f.policy }
 
 func (f *Forward) Close() error {
 	for _, u := range f.us {
@@ -297,7 +312,8 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}
 
 	query := qCtx.Q()
-	if _, valid := ecs.ValidatedQuery(query.IsEdns0()); !valid {
+	initialOpt, single := ecs.SingleOPT(query)
+	if _, valid := ecs.ValidatedQuery(initialOpt); !single || !valid {
 		return nil, errors.New("invalid query ECS")
 	}
 	queryPayload, err := pool.PackBuffer(query)
@@ -319,15 +335,9 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		forwarded bool
 	}
 	selectResponse := func(result res) (*dns.Msg, error) {
-		valid := true
-		if result.queryOpt == nil {
-			valid = ecs.ValidateResponse(query.IsEdns0(), result.r.IsEdns0())
-		}
 		qCtx.SetResponse(result.r)
 		if result.queryOpt != nil {
 			qCtx.SetForwardECS(result.queryOpt, result.forwarded)
-		} else if !valid {
-			qCtx.MarkInvalidUpstreamECS()
 		}
 		return result.r, nil
 	}
@@ -420,6 +430,20 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			if err != nil {
 				if firstErr == nil {
 					firstErr = err
+				}
+				continue
+			}
+
+			// Validate each candidate against its own sent ECS before it can
+			// win selection, including negative or otherwise nonpositive replies.
+			sentOpt := result.queryOpt
+			if sentOpt == nil {
+				sentOpt = initialOpt
+			}
+			responseOpt, single := ecs.SingleOPT(r)
+			if !single || !ecs.ValidateResponse(sentOpt, responseOpt) {
+				if firstErr == nil {
+					firstErr = errors.New("invalid upstream response ECS")
 				}
 				continue
 			}

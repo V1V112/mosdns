@@ -59,6 +59,7 @@ const (
 	dumpBlockSize                 = 128
 	dumpMaximumBlockLength        = 1 << 20 // 1M block. 8kb pre entry. Should be enough.
 	dumpMaximumTotalLength        = 256 << 20
+	defaultDumpMaxBytes           = 64 << 20
 	activeRefreshDumpStateVersion = 1
 
 	shardCount = 256   // 256分段锁，平衡锁竞争与内存开销
@@ -103,6 +104,10 @@ var keyBufferPool = sync.Pool{
 		return &b
 	},
 }
+
+// Decode only one cache dump at a time across instances. A router may have
+// several large caches whose startup restoration would otherwise overlap.
+var dumpDecodeSlot = make(chan struct{}, 1)
 
 // 复用 dns.Msg 对象用于 Unpack 解包过程
 var dnsMsgPool = sync.Pool{
@@ -444,6 +449,7 @@ type Args struct {
 	ExcludeDomain ActiveRefreshDomainArgs `yaml:"exclude_domain"`
 	DumpFile      string                  `yaml:"dump_file"`
 	DumpInterval  int                     `yaml:"dump_interval"`
+	DumpMaxBytes  int                     `yaml:"dump_max_bytes"`
 	ActiveRefresh ActiveRefreshArgs       `yaml:"active_refresh"`
 }
 
@@ -455,6 +461,7 @@ type argsRaw struct {
 	ExcludeDomain ActiveRefreshDomainArgs `yaml:"exclude_domain"`
 	DumpFile      string                  `yaml:"dump_file"`
 	DumpInterval  int                     `yaml:"dump_interval"`
+	DumpMaxBytes  int                     `yaml:"dump_max_bytes"`
 	ActiveRefresh ActiveRefreshArgs       `yaml:"active_refresh"`
 }
 
@@ -467,6 +474,7 @@ func (a *Args) UnmarshalYAML(node *yaml.Node) error {
 	a.LazyCacheTTL = raw.LazyCacheTTL
 	a.DumpFile = raw.DumpFile
 	a.DumpInterval = raw.DumpInterval
+	a.DumpMaxBytes = raw.DumpMaxBytes
 	a.EnableECS = raw.EnableECS
 	a.ExcludeDomain = raw.ExcludeDomain
 	a.ActiveRefresh = raw.ActiveRefresh
@@ -492,6 +500,7 @@ func (a *Args) UnmarshalYAML(node *yaml.Node) error {
 func (a *Args) init() {
 	utils.SetDefaultUnsignNum(&a.Size, 1024)
 	utils.SetDefaultUnsignNum(&a.DumpInterval, 600)
+	utils.SetDefaultUnsignNum(&a.DumpMaxBytes, defaultDumpMaxBytes)
 	a.ActiveRefresh.init(a.Size)
 }
 
@@ -613,13 +622,18 @@ type Cache struct {
 	updatedKey        atomic.Uint64
 	refreshEpoch      atomic.Uint64
 	ecsNamespaceReady sync.Once
+	ecsBinding        atomic.Pointer[cacheECSBinding]
 	generation        atomic.Uint64
 	flushMu           sync.RWMutex
 	commitLocks       [shardCount]sync.Mutex
 
-	shards     [shardCount]*l1Shard
-	dumpMu     sync.Mutex
-	dumpLoopWG sync.WaitGroup
+	shards             [shardCount]*l1Shard
+	dumpMu             sync.Mutex
+	dumpLoopWG         sync.WaitGroup
+	dumpLoadMu         sync.Mutex
+	startupDumpPending bool
+	startupDumpOnce    sync.Once
+	startupDumpReady   atomic.Bool
 
 	queryTotal    prometheus.Counter
 	hitTotal      prometheus.Counter
@@ -731,6 +745,9 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 	if args == nil {
 		return nil, fmt.Errorf("cache args must not be nil")
 	}
+	if args.DumpMaxBytes < 0 || args.DumpMaxBytes > dumpMaximumTotalLength {
+		return nil, fmt.Errorf("dump_max_bytes must be between 0 and %d", dumpMaximumTotalLength)
+	}
 	if err := validateActiveRefreshBeforeDefaults(&args.ActiveRefresh); err != nil {
 		return nil, err
 	}
@@ -829,6 +846,7 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 		}
 	})
 	lb := map[string]string{"tag": opts.MetricsTag}
+	lazyQueueCapacity := min(args.Size, min(lazyTaskQueueCapacity, min(max(1, runtime.GOMAXPROCS(0)), 32)*256))
 	p = &Cache{
 		args:                       args,
 		manager:                    manager,
@@ -844,8 +862,8 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 		activeExcludeDomainValid:   true,
 		activeRefreshExec:          activeRefreshExec,
 		activeProbe:                probeCachedIP,
-		lazyTaskChan:               make(chan *lazyTask, lazyTaskQueueCapacity),
-		lazyQueueSlots:             make(chan struct{}, lazyTaskQueueCapacity),
+		lazyTaskChan:               make(chan *lazyTask, lazyQueueCapacity),
+		lazyQueueSlots:             make(chan struct{}, lazyQueueCapacity),
 		activeMeta:                 make(map[key]*activeRefreshMeta),
 		activeWake:                 make(chan struct{}, 1),
 		activeRestore:              make(map[key]decodedDumpEntry),
@@ -961,22 +979,27 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 		p.startWorkerPool()
 	}
 
-	if err := p.loadDump(); err != nil {
-		p.logger.Error("failed to load cache dump", zap.Error(err))
-	}
-	if p.manager != nil && !p.manager.PluginsLoaded() && p.backend.Len() != 0 {
+	// Restore only after the effective ECS policy and all cache continuations
+	// are known. Obsolete namespaces can be discarded before allocating entries.
+	p.startupDumpPending = manager != nil && !manager.PluginsLoaded() && args.DumpFile != ""
+	if p.startupDumpPending {
 		p.dumpLoopWG.Add(1)
 		go func() {
 			defer p.dumpLoopWG.Done()
 			select {
 			case <-p.lifecycleCtx.Done():
 			case <-p.manager.PluginsReady():
-				p.ensureECSNamespaceReady()
+				p.loadStartupDump()
 			}
 		}()
+	} else {
+		p.loadStartupDump()
 	}
 	if p.activeRefreshExec != nil {
 		p.bindActiveRefreshReplay(sequence.ChainWalker{})
+	}
+	if manager != nil && args.EnableECS {
+		manager.RegisterECSCache()
 	}
 	p.startDumpLoop()
 	p.startActiveRefresh()
@@ -1249,8 +1272,14 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		if !c.manager.PluginsLoaded() {
 			return next.ExecNext(ctx, qCtx)
 		}
+		if c.startupDumpPending {
+			c.loadStartupDump()
+		}
+		if binding := c.ecsBinding.Load(); binding != nil && binding.policy != nil && (binding.policy.HasECS() || c.manager.CacheECSPolicy(true) != nil) {
+			c.bindECSContinuation(next)
+		}
 		c.ensureECSNamespaceReady()
-		policy = c.manager.ForwardECSPolicy()
+		policy = c.forwardPolicy()
 	}
 	activeRefresh := c.activeRefreshEnabled()
 	if activeRefresh {
@@ -1622,8 +1651,10 @@ func (c *Cache) Close() error {
 		c.activeWorkers.Wait()
 		c.dumpLoopWG.Wait()
 		c.drainPendingRefreshTasks()
-		if err := c.dumpCacheOnClose(); err != nil {
-			c.logger.Error("failed to dump cache", zap.Error(err))
+		if !c.startupDumpPending || c.startupDumpReady.Load() {
+			if err := c.dumpCacheOnClose(); err != nil {
+				c.logger.Error("failed to dump cache", zap.Error(err))
+			}
 		}
 		c.clearActiveRefreshState()
 		c.refreshInFlight.Clear()
@@ -1688,6 +1719,20 @@ func (c *Cache) loadDump() error {
 	return nil
 }
 
+func (c *Cache) loadStartupDump() {
+	c.startupDumpOnce.Do(func() {
+		if c.lifecycleCtx.Err() != nil {
+			return
+		}
+		if err := c.loadDump(); err != nil {
+			c.logger.Error("failed to load cache dump", zap.Error(err))
+		}
+		if c.lifecycleCtx.Err() == nil {
+			c.startupDumpReady.Store(true)
+		}
+	})
+}
+
 func (c *Cache) startDumpLoop() {
 	if len(c.args.DumpFile) == 0 {
 		return
@@ -1725,6 +1770,12 @@ func (c *Cache) dumpCacheOnClose() error {
 }
 
 func (c *Cache) dumpCacheInternal(allowClosed bool) error {
+	if c.startupDumpPending && !c.startupDumpReady.Load() && !allowClosed {
+		if !c.manager.PluginsLoaded() {
+			return fmt.Errorf("plugins are still loading")
+		}
+		c.loadStartupDump()
+	}
 	c.dumpMu.Lock()
 	defer c.dumpMu.Unlock()
 	return c.persistDumpLocked(allowClosed, false)
@@ -1762,6 +1813,15 @@ func (c *Cache) FlushCache() error {
 	c.logger.Info("flushing cache via api")
 	if c.lifecycleCtx.Err() != nil {
 		return errCacheClosing
+	}
+	if c.startupDumpPending {
+		// An explicitly requested flush before readiness supersedes the saved
+		// dump. Otherwise wait for startup restore before invalidating entries.
+		if c.manager.PluginsLoaded() {
+			c.loadStartupDump()
+		} else {
+			c.startupDumpOnce.Do(func() { c.startupDumpReady.Store(true) })
+		}
 	}
 	defer c.notifyActiveScheduler()
 	dumpConfigured := len(c.args.DumpFile) > 0
@@ -1845,6 +1905,13 @@ func (c *Cache) Api() *chi.Mux {
 	})
 
 	r.Post("/load_dump", coremain.WithAsyncGC(func(w http.ResponseWriter, req *http.Request) {
+		if c.startupDumpPending {
+			if !c.manager.PluginsLoaded() {
+				http.Error(w, "plugins are still loading", http.StatusServiceUnavailable)
+				return
+			}
+			c.loadStartupDump()
+		}
 		if _, err := c.readDump(req.Body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -2078,10 +2145,16 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 	gw.Name = dumpHeader
 
 	block := new(CacheDumpBlock)
+	var totalLength int
+	var blockLength int
 	writeBlock := func() error {
 		b, err := proto.Marshal(block)
 		if err != nil {
 			return fmt.Errorf("failed to marshal protobuf, %w", err)
+		}
+		totalLength += len(b)
+		if totalLength > c.args.DumpMaxBytes {
+			return fmt.Errorf("cache dump exceeds %d bytes", c.args.DumpMaxBytes)
 		}
 		l := make([]byte, 8)
 		binary.BigEndian.PutUint64(l, uint64(len(b)))
@@ -2093,6 +2166,7 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 		}
 		en += len(block.GetEntries())
 		block.Reset()
+		blockLength = 0
 		return nil
 	}
 
@@ -2103,6 +2177,7 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 	popularity := c.snapshotActiveRefreshPopularityForDump()
 	entries := make([]*CachedEntry, 0, c.backend.Len())
 	activities := make([]*activeActivity, 0, c.backend.Len())
+	retainedBytes := 0
 	rangeFunc := func(k key, v *item, cacheExpirationTime time.Time) error {
 		// A probe-retained stale answer carries an absolute in-memory age
 		// budget. Do not persist it and accidentally reset that budget after
@@ -2112,6 +2187,10 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 		}
 		if (c.manager == nil || c.manager.PluginsLoaded()) && !c.cachedECSMatchesPolicy(k, v) {
 			return nil
+		}
+		retainedBytes += len(k) + len(v.resp)
+		if retainedBytes > c.args.DumpMaxBytes {
+			return fmt.Errorf("cache dump exceeds %d bytes", c.args.DumpMaxBytes)
 		}
 		entries = append(entries, &CachedEntry{
 			Key:                 []byte(k),
@@ -2127,6 +2206,12 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 		return nil
 	}
 	rangeErr := c.backend.Range(rangeFunc)
+	if rangeErr != nil {
+		if !flushLocked {
+			c.flushMu.RUnlock()
+		}
+		return en, rangeErr
+	}
 	for i, entry := range entries {
 		activity := activities[i]
 		accessCount, admissionState := snapshotActiveAdmissionStateFromActivity(activity)
@@ -2156,14 +2241,30 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 	if !flushLocked {
 		c.flushMu.RUnlock()
 	}
-	if rangeErr != nil {
-		_ = gw.Close()
-		return en, rangeErr
+	// Preflight the serialized size before writing even the gzip header, so
+	// an oversized HTTP export returns an error rather than a partial dump.
+	var serializedBytes int
+	for _, entry := range entries {
+		entryLength := proto.Size(&CacheDumpBlock{Entries: []*CachedEntry{entry}})
+		serializedBytes += entryLength
+		if entryLength > dumpMaximumBlockLength || serializedBytes > c.args.DumpMaxBytes {
+			return en, fmt.Errorf("cache dump exceeds configured size or per-block limit")
+		}
 	}
 	// Serialize after releasing backend shard locks and the flush snapshot lock.
 	// A slow disk or HTTP dump consumer must not stall ordinary cache operations.
 	for _, entry := range entries {
+		entryLength := proto.Size(&CacheDumpBlock{Entries: []*CachedEntry{entry}})
+		if entryLength > dumpMaximumBlockLength {
+			return en, fmt.Errorf("cache dump entry exceeds block limit")
+		}
+		if len(block.Entries) != 0 && blockLength+entryLength > dumpMaximumBlockLength {
+			if err := writeBlock(); err != nil {
+				return en, err
+			}
+		}
 		block.Entries = append(block.Entries, entry)
+		blockLength += entryLength
 		if len(block.Entries) >= dumpBlockSize {
 			if err := writeBlock(); err != nil {
 				return en, err
@@ -2180,6 +2281,16 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 
 func (c *Cache) readDump(r io.Reader) (int, error) {
 	if c.lifecycleCtx.Err() != nil {
+		return 0, context.Canceled
+	}
+	if !c.dumpLoadMu.TryLock() {
+		return 0, fmt.Errorf("another cache dump is being loaded")
+	}
+	defer c.dumpLoadMu.Unlock()
+	select {
+	case dumpDecodeSlot <- struct{}{}:
+		defer func() { <-dumpDecodeSlot }()
+	case <-c.lifecycleCtx.Done():
 		return 0, context.Canceled
 	}
 	c.ensureECSNamespaceReady()
@@ -2213,6 +2324,8 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			}
 		}
 		entries = kept
+		// Release filtered staging entries immediately.
+		clear(kept[len(kept):cap(kept)])
 		if len(entries) == 0 {
 			c.flushMu.Unlock()
 			return 0, nil
@@ -2252,6 +2365,9 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 	decodedEntryCount := 0
 	now := time.Now()
 	for {
+		if c.lifecycleCtx.Err() != nil {
+			return nil, context.Canceled
+		}
 		var header [8]byte
 		_, err := io.ReadFull(gr, header[:])
 		if errors.Is(err, io.EOF) {
@@ -2270,8 +2386,8 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 			return nil, fmt.Errorf("invalid header, block length is big, %d", u)
 		}
 		totalLength += u
-		if totalLength > dumpMaximumTotalLength {
-			return nil, fmt.Errorf("cache dump decoded data exceeds %d bytes", dumpMaximumTotalLength)
+		if totalLength > uint64(c.args.DumpMaxBytes) {
+			return nil, fmt.Errorf("cache dump decoded data exceeds %d bytes", c.args.DumpMaxBytes)
 		}
 		b := make([]byte, int(u))
 		_, err = io.ReadFull(gr, b)
@@ -2301,7 +2417,9 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 			}
 			msgExpTime := time.Unix(entry.GetMsgExpirationTime(), 0)
 			storedTime := time.Unix(entry.GetMsgStoredTime(), 0)
-			resp := append([]byte(nil), entry.GetMsg()...)
+			// Protobuf owns this byte slice. Transfer it to the staged item
+			// rather than keeping a second copy of every packed DNS response.
+			resp := entry.GetMsg()
 			restored := new(dns.Msg)
 			if err := restored.Unpack(resp); err != nil {
 				return nil, fmt.Errorf("cache dump contains an invalid DNS message, %w", err)
@@ -2312,7 +2430,11 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 			if restored.Rcode == dns.RcodeServerFailure {
 				continue
 			}
-			sentECS, validECS := decodeDumpECS(k, restored.IsEdns0(), entry)
+			responseOpt, single := ecs.SingleOPT(restored)
+			if !single {
+				continue
+			}
+			sentECS, validECS := decodeDumpECS(k, responseOpt, entry)
 			if !validECS {
 				continue
 			}
@@ -2351,7 +2473,7 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 				activity.admissionState.Store(uint64(uint32(lastRealAccess.Unix()))<<32 | 1)
 			}
 			i.activity.Store(activity)
-			i.upstreamOpt = copyCacheableUpstreamOPT(restored.IsEdns0())
+			i.upstreamOpt = copyCacheableUpstreamOPT(responseOpt)
 			i.sentECS = sentECS
 			i.addedECS, i.forwardedECS = entry.GetAddedEcs(), entry.GetForwardedEcs()
 			if (c.manager == nil || c.manager.PluginsLoaded()) && !c.cachedECSMatchesPolicy(k, i) {
@@ -2393,27 +2515,15 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 // query contains an ECS option that cannot be represented safely; callers
 // should bypass caching instead of collapsing it into the non-ECS key.
 func getECSClient(qCtx *query_context.Context) (client []byte, valid bool) {
-	option, valid := ecs.SingleOption(qCtx.QOpt())
-	if !valid || option == nil {
-		return nil, valid
+	opt, valid := ecs.SingleOPT(qCtx.Q())
+	if !valid {
+		return nil, false
 	}
-	return ecs.Canonical(option, true)
+	return ecs.KeyFragment(opt)
 }
 
 func getClientIdentitySubnet(qCtx *query_context.Context) []byte {
-	addr := qCtx.ServerMeta.ClientAddr.Unmap()
-	if !addr.IsValid() {
-		return nil
-	}
-	if addr.Is4() {
-		ip := addr.As4()
-		return append([]byte{0, 1, 32}, ip[:]...)
-	}
-	if addr.Is6() {
-		ip := addr.As16()
-		return append([]byte{0, 2, 128}, ip[:]...)
-	}
-	return nil
+	return ecs.SourceIdentity(qCtx.ServerMeta.ClientAddr)
 }
 
 func getMsgKeyBytes(q *dns.Msg, qCtx *query_context.Context, useECS bool, policies ...*coremain.ForwardECSPolicy) ([]byte, *[]byte) {
@@ -2438,34 +2548,17 @@ func getMsgKeyBytes(q *dns.Msg, qCtx *query_context.Context, useECS bool, polici
 	}
 	var clientECS, identity []byte
 	legacyEnableECS := policy == nil && useECS
-	if policy != nil {
-		if policy.Forward || useECS {
+	if useECS || policy != nil {
+		if useECS || policy.UsesClientECS() {
 			option, valid := ecsOptionFragment(qCtx.ClientOpt())
 			if !valid {
 				return nil, nil
 			}
 			clientECS = option
 		}
-		if policy.Send || useECS {
+		if useECS || policy.UsesClientAddress() {
 			identity = getClientIdentitySubnet(qCtx)
 			if useECS && len(ecs) == 0 && len(identity) == 0 {
-				return nil, nil
-			}
-		}
-	} else if legacyEnableECS {
-		// Keep the actual query ECS and the original client inputs in separate
-		// fields. Reusing the base ECS field for a source-address fallback made
-		// (client address, no ECS) and (same address as an explicit full-length
-		// ECS) indistinguishable. The tagged suffix also lets a refreshed dump
-		// recreate the original query without turning a source address into ECS.
-		option, valid := ecsOptionFragment(qCtx.ClientOpt())
-		if !valid {
-			return nil, nil
-		}
-		clientECS = option
-		if len(ecs) == 0 {
-			identity = getClientIdentitySubnet(qCtx)
-			if len(identity) == 0 {
 				return nil, nil
 			}
 		}
@@ -3041,7 +3134,9 @@ func (c *Cache) commitPreparedMatching(k key, epoch uint64, checkEpoch bool, mat
 	} else {
 		c.backend.Store(k, prepared.item, prepared.cacheExpiration)
 	}
-	c.shards[k.Sum()%shardCount].updateL1(k, prepared.msg.Copy(), prepared.item)
+	// L1 keeps upstream OPT separately. Do not retain another OPT/RR graph
+	// inside its response template on top of the packed L2 message.
+	c.shards[k.Sum()%shardCount].updateL1(k, copyNoOpt(prepared.msg), prepared.item)
 	c.updatedKey.Add(1)
 	return true
 }

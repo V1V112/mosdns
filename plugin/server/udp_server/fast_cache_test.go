@@ -234,6 +234,17 @@ func TestFastCacheModeResources(t *testing.T) {
 	}
 }
 
+func TestFastCacheDefersLargeUserspaceTable(t *testing.T) {
+	fc, err := newFastCacheWithDeps(resolvedFastCacheMode{userspace: true, userspaceSize: legacyFastCacheSize, deferUserspace: true}, zap.NewNop(), testFastCacheDeps(time.Unix(1000, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	if fc.localCapacity() != 0 {
+		t.Fatal("question-only table allocated before ECS policy is known")
+	}
+}
+
 func TestFastCacheStoreCopiesAndChecksQuestion(t *testing.T) {
 	now := time.Unix(1000, 0)
 	fc, err := newFastCacheWithDeps(
@@ -327,14 +338,39 @@ func TestFastHandlerPayloadOwnership(t *testing.T) {
 	}
 }
 
-func TestForwardECSBypassesQuestionOnlyFastCache(t *testing.T) {
+func TestECSBypassesQuestionOnlyFastCache(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		register func(*coremain.Mosdns)
+	}{
+		{"upstream ECS", func(m *coremain.Mosdns) {
+			m.RegisterForwardECS("resolver", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &ecs.Args{Send: true}}})
+		}},
+		{"legacy handler", func(m *coremain.Mosdns) { m.RegisterECSHandler("legacy", ecs.Args{Send: true}) }},
+		{"legacy forwarder", func(m *coremain.Mosdns) { m.RegisterECSForwarder() }},
+		{"enable_ecs cache", func(m *coremain.Mosdns) { m.RegisterECSCache() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := coremain.NewTestMosdnsWithPlugins(nil)
+			tc.register(m)
+			testECSBypassesQuestionOnlyFastCache(t, m)
+		})
+	}
+}
+
+func testECSBypassesQuestionOnlyFastCache(t *testing.T, m *coremain.Mosdns) {
+	t.Helper()
+	kernel := &fastCache{kernelEnabled: true}
+	kernel.setKernelActive(true)
+	_, _, selectedKernel := applyFastAccelSelection([]*fastAccelRegistration{{manager: m, fc: kernel, port: 53}})
+	if selectedKernel != 0 || kernel.kernelActive.Load() {
+		t.Fatal("ECS left question-only kernel cache enabled")
+	}
 	fc, err := newFastCacheWithDeps(resolvedFastCacheMode{userspace: true, userspaceSize: 8}, zap.NewNop(), testFastCacheDeps(time.Unix(1000, 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fc.Close()
-	m := coremain.NewTestMosdnsWithPlugins(nil)
-	m.RegisterForwardECS("resolver", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &ecs.Args{Send: true}}})
 	response, q := testFastCacheResponse(t, 1, "ecs-fast-cache.example.", 60)
 	fc.store(response, false, 0)
 	query, err := q.Pack()

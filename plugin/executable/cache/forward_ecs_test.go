@@ -234,9 +234,9 @@ func forwardECSClientQuery(clientAddr string, prefix *dns.EDNS0_SUBNET) *query_c
 	return qc
 }
 
-func legacyEnableECSKey(t *testing.T, qc *query_context.Context) key {
+func legacyEnableECSKey(t *testing.T, qc *query_context.Context, policies ...*coremain.ForwardECSPolicy) key {
 	t.Helper()
-	wire, pooled := getMsgKeyBytes(qc.Q(), qc, true, nil)
+	wire, pooled := getMsgKeyBytes(qc.Q(), qc, true, policies...)
 	if pooled == nil {
 		t.Fatal("missing legacy enable_ecs key")
 	}
@@ -296,7 +296,12 @@ func TestLegacyEnableECSKeyDistinguishesClientAddressFromExplicitECS(t *testing.
 			qc := forwardECSQuery(client, "")
 			qc.QOpt().Option = append(qc.QOpt().Option, ecs.CloneSubnet(fullClient))
 			return qc
-		}, wantQueryFragment: fullFragment},
+		}, wantQueryFragment: fullFragment, wantServer: netip.MustParseAddr(client)},
+		{name: "same query ECS from another client", query: func() *query_context.Context {
+			qc := forwardECSQuery("192.0.2.2", "")
+			qc.QOpt().Option = append(qc.QOpt().Option, ecs.CloneSubnet(fullClient))
+			return qc
+		}, wantQueryFragment: fullFragment, wantServer: netip.MustParseAddr("192.0.2.2")},
 	}
 	keys := make(map[key]string, len(tests))
 	for _, tc := range tests {
@@ -335,6 +340,18 @@ func TestLegacyEnableECSKeyDistinguishesClientAddressFromExplicitECS(t *testing.
 				t.Fatal("active refresh accepted a replay from another ECS input")
 			}
 		})
+	}
+	// IPv6 full-length ECS also needs separate query and client/source fields.
+	v6 := "2001:db8::1234"
+	fullV6 := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 2, SourceNetmask: 128, Address: net.ParseIP(v6)}
+	plain := legacyEnableECSKey(t, forwardECSQuery(v6, ""))
+	explicit := legacyEnableECSKey(t, forwardECSClientQuery(v6, fullV6))
+	if plain == explicit {
+		t.Fatal("IPv6 source address collided with explicit /128 ECS")
+	}
+	qc, ok := queryContextFromKey(explicit)
+	if !ok || qc.ServerMeta.ClientAddr.String() != v6 || legacyEnableECSKey(t, qc) != explicit {
+		t.Fatal("IPv6 legacy ECS key did not round trip")
 	}
 }
 
@@ -424,10 +441,13 @@ func TestLegacyEnableECSEchoSurvivesCacheHitL2AndDump(t *testing.T) {
 		return nil
 	})
 	opts := Opts{BQ: sequence.NewBQ(m, m.Logger())}
-	c := newCacheForTest(t, &Args{Size: 32, EnableECS: true}, opts)
+	c := newDormantActiveCache(t, &Args{Size: 32, EnableECS: true, LazyCacheTTL: 600}, opts)
 	defer c.Close()
+	inner := newCacheForTest(t, &Args{Size: 32, EnableECS: true}, opts)
+	defer inner.Close()
 	plugins["cache"] = c
-	flow, err := sequence.NewSequence(coremain.NewBP("legacy-echo", m), []sequence.RuleArgs{{Exec: []any{"$cache", "$legacy", "$resolver"}}})
+	plugins["inner"] = inner
+	flow, err := sequence.NewSequence(coremain.NewBP("legacy-echo", m), []sequence.RuleArgs{{Exec: []any{"$cache", "$inner", "$legacy", "$resolver"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,16 +468,54 @@ func TestLegacyEnableECSEchoSurvivesCacheHitL2AndDump(t *testing.T) {
 	}
 
 	run(c)
-	k := legacyEnableECSKey(t, forwardECSClientQuery("192.0.2.1", clientECS))
+	k := legacyEnableECSKey(t, forwardECSClientQuery("192.0.2.1", clientECS), c.forwardPolicy())
 	stored, _, ok := c.backend.Get(k)
 	if !ok || stored.sentECS == nil || !stored.forwardedECS {
 		t.Fatal("legacy validated echo was not persisted as cache provenance")
+	}
+	if v, _, ok := inner.backend.Get(k); !ok || !v.forwardedECS {
+		t.Fatal("inner legacy cache did not persist ECS provenance")
+	}
+	if !m.RequiresECSCacheIsolation() {
+		t.Fatal("legacy ECS cache did not disable question-only acceleration")
 	}
 	run(c) // L1 hit
 	c.removeL1IfSource(k, stored)
 	run(c) // L2 hit
 	if calls != 1 {
 		t.Fatalf("resolver calls after L1/L2 hits = %d, want 1", calls)
+	}
+	// Refresh the outer cache through the inner cache's validated ECS hit.
+	c.activeMu.RLock()
+	meta := c.activeMeta[k]
+	c.activeMu.RUnlock()
+	if meta == nil || meta.task == nil {
+		t.Fatal("missing nested cache refresh metadata")
+	}
+	replay := replayContextForTest(t, meta)
+	next := meta.next.Fork()
+	c.runLazyUpdateTask(&lazyTask{k: k, expected: stored, qCtx: replay, nextBase: next, next: next.Fork(), epoch: c.refreshEpoch.Load(), flight: refreshFlightKey{k: k, generation: stored.generation}})
+	updated, _, ok := c.backend.Get(k)
+	if !ok || updated == stored || !updated.forwardedECS || calls != 1 {
+		t.Fatal("nested legacy cache did not accept inner ECS metadata during lazy refresh")
+	}
+	c.activeMu.RLock()
+	meta = c.activeMeta[k]
+	c.activeMu.RUnlock()
+	if meta == nil || meta.task == nil {
+		t.Fatal("missing active refresh after lazy refresh")
+	}
+	refreshCtx, ok := queryContextFromKey(k)
+	if !ok {
+		t.Fatal("could not rebuild nested refresh query")
+	}
+	snapshot, err := refreshCtx.SnapshotForReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.runActiveRefreshTask(&activeRefreshWork{task: meta.task, replay: snapshot, qCtx: refreshCtx, nextBase: meta.next, next: meta.next.Fork(), expected: updated, epoch: c.refreshEpoch.Load(), activityEpoch: updated.activityState().refreshEpoch(), flight: refreshFlightKey{k: k, generation: updated.generation}})
+	if v, _, ok := c.backend.Get(k); !ok || v == updated || !v.forwardedECS || calls != 1 {
+		t.Fatal("nested legacy cache did not accept inner ECS metadata during active refresh")
 	}
 
 	buf := new(bytes.Buffer)
@@ -503,7 +561,7 @@ func TestLegacyEnableECSCacheAndActiveRefreshKeepInputsSeparate(t *testing.T) {
 		return nil
 	})
 	plugins["resolver"] = resolver
-	c := newDormantActiveCache(t, &Args{Size: 32, EnableECS: true}, Opts{BQ: sequence.NewBQ(m, m.Logger())})
+	c := newDormantActiveCache(t, &Args{Size: 2 * shardCount, EnableECS: true}, Opts{BQ: sequence.NewBQ(m, m.Logger())})
 	defer c.Close()
 	plugins["cache"] = c
 	flow, err := sequence.NewSequence(coremain.NewBP("legacy-ecs", m), []sequence.RuleArgs{{Exec: "$cache"}, {Exec: "$legacy"}, {Exec: "$resolver"}})
@@ -556,7 +614,7 @@ func TestLegacyEnableECSCacheAndActiveRefreshKeepInputsSeparate(t *testing.T) {
 			if tc.explicit {
 				prefix = fullClient
 			}
-			k := legacyEnableECSKey(t, forwardECSClientQuery(client, prefix))
+			k := legacyEnableECSKey(t, forwardECSClientQuery(client, prefix), c.forwardPolicy())
 			stored, _, ok := c.backend.Get(k)
 			if !ok {
 				t.Fatal("cache entry missing before active refresh")
@@ -597,6 +655,413 @@ func TestLegacyEnableECSCacheAndActiveRefreshKeepInputsSeparate(t *testing.T) {
 				t.Fatalf("active refresh answer = %v, want %v", msg.Answer, tc.want)
 			}
 		})
+	}
+}
+
+func TestLegacyEnableECSConfigChangeRejectsDump(t *testing.T) {
+	oldArgs := ecs.Args{Preset: "203.0.113.1"}
+	newCache := func(cfg ecs.Args, independent bool) *Cache {
+		m := coremain.NewTestMosdnsWithPlugins(nil)
+		m.RegisterECSHandler("legacy", cfg)
+		if independent {
+			m.RegisterForwardECS("resolver", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &cfg}})
+		}
+		c := newCacheForTest(t, &Args{Size: 32, EnableECS: true}, Opts{BQ: sequence.NewBQ(m, m.Logger())})
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	c := newCache(oldArgs, false)
+	qc := forwardECSQuery("192.0.2.1", "")
+	k := legacyEnableECSKey(t, qc, c.forwardPolicy())
+	// Many upstreams do not echo ECS. The policy must still identify the
+	// preset used to obtain these otherwise indistinguishable response bytes.
+	handler, err := ecs.NewHandler(oldArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	option, _ := handler.Select(qc.QOpt(), qc.ClientOpt(), dns.ClassINET, qc.ServerMeta.ClientAddr)
+	qc.QOpt().Option = append(qc.QOpt().Option, option)
+	qc.SetResponse(testAResponse(t, qc.Q(), "192.0.2.9", 120))
+	p, ok := c.prepareCacheEntryForKey(k, qc, false)
+	if !ok || !c.commitPrepared(k, nil, c.refreshEpoch.Load(), p) {
+		t.Fatal("could not cache legacy preset response")
+	}
+	var dump bytes.Buffer
+	if _, err := c.writeDump(&dump); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		cfg         ecs.Args
+		independent bool
+		want        bool
+	}{
+		{"same settings", oldArgs, false, true},
+		{"new preset", ecs.Args{Preset: "198.51.100.1"}, false, false},
+		{"new mask", ecs.Args{Preset: oldArgs.Preset, Mask4: 25}, false, false},
+		{"forward client ECS", ecs.Args{Preset: oldArgs.Preset, Forward: true}, false, false},
+		{"send client IP", ecs.Args{Send: true}, false, false},
+		{"no legacy handler", ecs.Args{}, false, false},
+		{"mixed independent ECS", oldArgs, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restored := newCache(tc.cfg, tc.independent)
+			if _, err := restored.readDump(bytes.NewReader(dump.Bytes())); err != nil {
+				t.Fatal(err)
+			}
+			_, _, present := restored.backend.Get(k)
+			q, valid := queryContextFromKey(k)
+			if !valid || present != tc.want || restored.replayMatchesKey(k, q) != tc.want {
+				t.Fatalf("old key retained=%v, expected=%v", present, tc.want)
+			}
+		})
+	}
+	// The already tagged v1 key omitted source identity for queries carrying
+	// ECS. Do not use it after the key semantics change.
+	_, suffix, _ := keyECSParts(legacyEnableECSKey(t, forwardECSQuery("192.0.2.1", "")))
+	current := legacyEnableECSKey(t, forwardECSQuery("192.0.2.1", ""))
+	oldTagged := key(string(current[:len(current)-len(suffix)]) + "mosdns-legacyecs" + suffix[16:])
+	if (&Cache{args: &Args{EnableECS: true}}).currentForwardECSKey(oldTagged) {
+		t.Fatal("obsolete legacy namespace was accepted")
+	}
+}
+
+func TestLegacyEnableECSRetainsSourceWithExistingQueryECS(t *testing.T) {
+	const first = "2001:db8::1"
+	const second = "2001:db8::2"
+	plugins := map[string]any{}
+	m := coremain.NewTestMosdnsWithPlugins(plugins)
+	legacy, err := ecs_handler.Init(coremain.NewBP("legacy", m), &ecs.Args{Preset: "203.0.113.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugins["legacy"] = legacy
+	calls := 0
+	wantIP := func(addr string) string {
+		if addr == first {
+			return "192.0.2.1"
+		}
+		return "192.0.2.2"
+	}
+	plugins["resolver"] = sequence.ExecutableFunc(func(_ context.Context, qc *query_context.Context) error {
+		calls++
+		addr := qc.ServerMeta.ClientAddr.String()
+		option, valid := ecs.SingleOption(qc.QOpt())
+		if (addr != first && addr != second) || !valid || option == nil {
+			return fmt.Errorf("refresh lost query ECS or original address: %s, %v", addr, option)
+		}
+		qc.SetResponse(testAResponse(t, qc.Q(), wantIP(addr), 120))
+		return nil
+	})
+	opts := Opts{BQ: sequence.NewBQ(m, m.Logger())}
+	c := newDormantActiveCache(t, &Args{Size: 2 * shardCount, EnableECS: true}, opts)
+	defer c.Close()
+	plugins["cache"] = c
+	flow, err := sequence.NewSequence(coremain.NewBP("source-ecs", m), []sequence.RuleArgs{{Exec: []any{"$legacy", "$cache", "$resolver"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make(map[string]key)
+	for _, addr := range []string{first, second, first, second} {
+		qc := forwardECSQuery(addr, "")
+		if err := flow.Exec(context.Background(), qc); err != nil {
+			t.Fatal(err)
+		}
+		if qc.R() == nil || !qc.R().Answer[0].(*dns.A).A.Equal(net.ParseIP(wantIP(addr))) {
+			t.Fatalf("existing query ECS crossed client addresses: %s", addr)
+		}
+		keys[addr] = legacyEnableECSKey(t, qc, c.forwardPolicy())
+	}
+	if calls != 2 || keys[first] == keys[second] {
+		t.Fatalf("source isolation failed: calls=%d", calls)
+	}
+	var dump bytes.Buffer
+	if _, err := c.writeDump(&dump); err != nil {
+		t.Fatal(err)
+	}
+	restored := newDormantActiveCache(t, &Args{Size: 2 * shardCount, EnableECS: true}, opts)
+	defer restored.Close()
+	if _, err := restored.readDump(&dump); err != nil {
+		t.Fatal(err)
+	}
+	c.activeMu.RLock()
+	meta := c.activeMeta[keys[first]]
+	c.activeMu.RUnlock()
+	if meta == nil {
+		t.Fatal("missing original active refresh metadata")
+	}
+	if err := restored.BindContinuation(meta.next.Fork()); err != nil {
+		t.Fatal(err)
+	}
+	for addr, k := range keys {
+		restored.activeMu.RLock()
+		meta := restored.activeMeta[k]
+		restored.activeMu.RUnlock()
+		qc := replayContextForTest(t, meta)
+		if qc.ServerMeta.ClientAddr.String() != addr || !restored.replayMatchesKey(k, qc) {
+			t.Fatalf("dump lost original source: %s", addr)
+		}
+		old, _, ok := restored.backend.Get(k)
+		if !ok || meta.task == nil {
+			t.Fatal("missing restored refresh task")
+		}
+		snapshot, err := qc.SnapshotForReplay()
+		if err != nil {
+			t.Fatal(err)
+		}
+		restored.runActiveRefreshTask(&activeRefreshWork{task: meta.task, replay: snapshot, qCtx: qc, nextBase: meta.next, next: meta.next.Fork(), expected: old, epoch: restored.refreshEpoch.Load(), activityEpoch: old.activityState().refreshEpoch(), flight: refreshFlightKey{k: k, generation: old.generation}})
+		current, _, ok := restored.backend.Get(k)
+		if !ok || current == old {
+			t.Fatal("dump-restored active refresh did not commit")
+		}
+		msg := new(dns.Msg)
+		if err := msg.Unpack(current.resp); err != nil || !msg.Answer[0].(*dns.A).A.Equal(net.ParseIP(wantIP(addr))) {
+			t.Fatalf("refresh changed source-based answer: %s, %v", addr, err)
+		}
+	}
+	if calls != 4 {
+		t.Fatalf("active refresh calls=%d, want 4 total", calls)
+	}
+}
+
+func TestPresetECSClientRoutingAndReplay(t *testing.T) {
+	plugins := map[string]any{}
+	m := coremain.NewTestMosdnsWithPlugins(plugins)
+	configs := []ecs.Args{{Preset: "203.0.113.1"}, {Preset: "198.51.100.1"}}
+	m.RegisterForwardECS("routing", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &configs[0]}, {Enabled: true, ECS: &configs[1]}})
+	calls := 0
+	plugins["resolver"] = sequence.ExecutableFunc(func(_ context.Context, qc *query_context.Context) error {
+		calls++
+		i := 1
+		if qc.ServerMeta.ClientAddr.String() == "192.0.2.1" {
+			i = 0
+		}
+		h, err := ecs.NewHandler(configs[i])
+		if err != nil {
+			return err
+		}
+		o, _ := h.Select(qc.QOpt(), qc.ClientOpt(), dns.ClassINET, qc.ServerMeta.ClientAddr)
+		sent := ecs.CopyOPT(qc.QOpt())
+		sent.Option = append(sent.Option, o)
+		r := testAResponse(t, qc.Q(), fmt.Sprintf("192.0.2.%d", 10+i), 120)
+		r.Extra = append(r.Extra, ecs.CopyOPT(sent))
+		qc.SetResponse(r)
+		qc.SetForwardECS(sent, false)
+		return nil
+	})
+	c := newDormantActiveCache(t, &Args{Size: 2 * shardCount}, Opts{BQ: sequence.NewBQ(m, m.Logger())})
+	defer c.Close()
+	plugins["cache"] = c
+	flow, err := sequence.NewSequence(coremain.NewBP("route", m), []sequence.RuleArgs{{Exec: []any{"$cache", "$resolver"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 2; round++ {
+		for i, addr := range []string{"192.0.2.1", "192.0.2.2"} {
+			qc := forwardECSQuery(addr, "")
+			k := policyKey(t, qc, c.forwardPolicy())
+			if err := flow.Exec(context.Background(), qc); err != nil {
+				t.Fatal(err)
+			}
+			if got := qc.R().Answer[0].(*dns.A).A.String(); got != fmt.Sprintf("192.0.2.%d", 10+i) {
+				t.Fatalf("client %s got %s", addr, got)
+			}
+			restored, ok := queryContextFromKey(k)
+			if !ok || restored.ServerMeta.ClientAddr.String() != addr || !c.replayMatchesKey(k, restored) {
+				t.Fatal("preset route did not restore client identity")
+			}
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("resolver calls %d, want 2", calls)
+	}
+}
+
+type directForwardForTest struct {
+	policy *coremain.ForwardECSPolicy
+	sequence.ExecutableFunc
+}
+
+func (f directForwardForTest) DirectECSPolicy() *coremain.ForwardECSPolicy { return f.policy }
+
+func TestDirectForwardCacheOmitsUnrelatedGlobalECSInputs(t *testing.T) {
+	plugins := map[string]any{}
+	m := coremain.NewTestMosdnsWithPlugins(plugins)
+	m.RegisterForwardECS("other", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &ecs.Args{Send: true}}})
+	direct := coremain.DirectForwardECSPolicy("plain", []coremain.UpstreamOverrideConfig{{Enabled: true, Addr: "192.0.2.53"}})
+	calls := 0
+	plugins["plain"] = directForwardForTest{policy: direct, ExecutableFunc: func(_ context.Context, qc *query_context.Context) error {
+		calls++
+		qc.SetResponse(testAResponse(t, qc.Q(), "192.0.2.3", 120))
+		return nil
+	}}
+	c := newCacheForTest(t, &Args{Size: 2 * shardCount}, Opts{BQ: sequence.NewBQ(m, m.Logger())})
+	defer c.Close()
+	plugins["cache"] = c
+	flow, err := sequence.NewSequence(coremain.NewBP("direct", m), []sequence.RuleArgs{{Exec: []any{"$cache", "$plain"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.forwardPolicy(); p != direct || p.UsesClientAddress() || p.UsesClientECS() {
+		t.Fatal("unrelated ECS broadened direct cache key")
+	}
+	for _, addr := range []string{"192.0.2.1", "2001:db8::1"} {
+		if err := flow.Exec(context.Background(), forwardECSQuery(addr, "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("direct plain cache made %d resolver calls", calls)
+	}
+}
+
+func TestNestedLegacyLocalECSMetadata(t *testing.T) {
+	for _, cfg := range []ecs.Args{{Preset: "203.0.113.1"}, {Send: true, Mask4: 25}} {
+		for _, mixed := range []bool{false, true} {
+			for _, echo := range []bool{false, true} {
+				t.Run(fmt.Sprintf("send=%v/mixed=%v/echo=%v", cfg.Send, mixed, echo), func(t *testing.T) {
+					plugins := map[string]any{}
+					m := coremain.NewTestMosdnsWithPlugins(plugins)
+					legacy, err := ecs_handler.Init(coremain.NewBP("legacy", m), &cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					plugins["legacy"] = legacy
+					if mixed {
+						m.RegisterForwardECS("other", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &ecs.Args{Send: true}}})
+					}
+					opts := Opts{BQ: sequence.NewBQ(m, m.Logger())}
+					inner := newCacheForTest(t, &Args{Size: 512, EnableECS: true}, opts)
+					defer inner.Close()
+					outer := newDormantActiveCache(t, &Args{Size: 512, EnableECS: true, LazyCacheTTL: 600}, opts)
+					defer outer.Close()
+					plugins["inner"], plugins["outer"] = inner, outer
+					calls := 0
+					plugins["resolver"] = sequence.ExecutableFunc(func(_ context.Context, qc *query_context.Context) error {
+						calls++
+						r := testAResponse(t, qc.Q(), "192.0.2.9", 120)
+						if echo {
+							r.Extra = append(r.Extra, ecs.CopyOPT(qc.QOpt()))
+						}
+						qc.SetResponse(r)
+						return nil
+					})
+					warm, err := sequence.NewSequence(coremain.NewBP("warm", m), []sequence.RuleArgs{{Exec: []any{"$inner", "$legacy", "$resolver"}}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					flow, err := sequence.NewSequence(coremain.NewBP("outer", m), []sequence.RuleArgs{{Exec: []any{"$outer", "$inner", "$legacy", "$resolver"}}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					qc := forwardECSQuery("192.0.2.1", "")
+					k := legacyEnableECSKey(t, qc, inner.forwardPolicy())
+					if err := warm.Exec(context.Background(), qc); err != nil {
+						t.Fatal(err)
+					}
+					if err := flow.Exec(context.Background(), forwardECSQuery("192.0.2.1", "")); err != nil {
+						t.Fatal(err)
+					}
+					old, _, ok := outer.backend.Get(k)
+					if !ok || old.sentECS == nil || old.forwardedECS || calls != 1 {
+						t.Fatal("outer cache failed to store inner local ECS")
+					}
+					outer.activeMu.RLock()
+					meta := outer.activeMeta[k]
+					outer.activeMu.RUnlock()
+					replay := replayContextForTest(t, meta)
+					next := meta.next.Fork()
+					outer.runLazyUpdateTask(&lazyTask{k: k, expected: old, qCtx: replay, nextBase: next, next: next.Fork(), epoch: outer.refreshEpoch.Load(), flight: refreshFlightKey{k: k, generation: old.generation}})
+					v, _, ok := outer.backend.Get(k)
+					if !ok || v == old || v.sentECS == nil || calls != 1 {
+						t.Fatal("nested local ECS lazy refresh failed")
+					}
+					outer.activeMu.RLock()
+					meta = outer.activeMeta[k]
+					outer.activeMu.RUnlock()
+					if meta == nil || meta.task == nil {
+						t.Fatal("missing active refresh after lazy refresh")
+					}
+					refreshCtx, ok := queryContextFromKey(k)
+					if !ok {
+						t.Fatal("missing replay context")
+					}
+					snapshot, err := refreshCtx.SnapshotForReplay()
+					if err != nil {
+						t.Fatal(err)
+					}
+					outer.runActiveRefreshTask(&activeRefreshWork{task: meta.task, replay: snapshot, qCtx: refreshCtx, nextBase: meta.next, next: meta.next.Fork(), expected: v, epoch: outer.refreshEpoch.Load(), activityEpoch: v.activityState().refreshEpoch(), flight: refreshFlightKey{k: k, generation: v.generation}})
+					if refreshed, _, ok := outer.backend.Get(k); !ok || refreshed == v || refreshed.sentECS == nil || calls != 1 {
+						t.Fatal("nested local ECS active refresh failed")
+					}
+					var dump bytes.Buffer
+					if _, err := outer.writeDump(&dump); err != nil {
+						t.Fatal(err)
+					}
+					entries, err := outer.decodeDump(&dump)
+					if err != nil || len(entries) != 1 || entries[0].item.sentECS == nil {
+						t.Fatal("local ECS dump lost actual sent prefix", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDumpRejectsMismatchedLegacyQueryECS(t *testing.T) {
+	c := newCacheForTest(t, &Args{Size: 32}, Opts{})
+	defer c.Close()
+	qc := forwardECSQuery("192.0.2.1", "")
+	qc.QOpt().Option = append(qc.QOpt().Option, &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.ParseIP("203.0.113.0")})
+	k := testCacheKey(t, qc)
+	r := testAResponse(t, qc.Q(), "192.0.2.9", 120)
+	opt := ecs.CopyOPT(qc.QOpt())
+	opt.Option[0].(*dns.EDNS0_SUBNET).Address = net.ParseIP("198.51.100.0")
+	r.Extra = append(r.Extra, opt)
+	wire, err := r.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	dump := encodeLegacyDumpEntry(t, &CachedEntry{Key: []byte(k), Msg: wire, CacheExpirationTime: now.Add(time.Hour).Unix(), MsgExpirationTime: now.Add(time.Hour).Unix(), MsgStoredTime: now.Unix()})
+	if n, err := c.readDump(bytes.NewReader(dump)); err != nil || n != 0 {
+		t.Fatalf("mismatched legacy ECS accepted: %d, %v", n, err)
+	}
+}
+
+func TestCacheDumpAndLazyQueueMemoryBounds(t *testing.T) {
+	// The configured entry count and processor count both bound lazy replay
+	// contexts. A small cache should not allocate the full historical queue.
+	c := newCacheForTest(t, &Args{Size: 32, DumpMaxBytes: 32}, Opts{})
+	defer c.Close()
+	if cap(c.lazyTaskChan) > 32 || cap(c.lazyQueueSlots) != cap(c.lazyTaskChan) {
+		t.Fatal("lazy queue exceeds cache capacity")
+	}
+	qc := forwardECSQuery("192.0.2.1", "")
+	qc.SetResponse(testAResponse(t, qc.Q(), "192.0.2.9", 120))
+	k := testCacheKey(t, qc)
+	p, ok := c.prepareCacheEntryForKey(k, qc, false)
+	if !ok || !c.commitPrepared(k, nil, c.refreshEpoch.Load(), p) {
+		t.Fatal("cache write failed")
+	}
+	var dump bytes.Buffer
+	if _, err := c.writeDump(&dump); err == nil {
+		t.Fatal("oversized dump write was accepted")
+	}
+	wire, err := qc.R().Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	raw := encodeLegacyDumpEntry(t, &CachedEntry{Key: []byte(k), Msg: wire, CacheExpirationTime: now.Add(time.Hour).Unix(), MsgExpirationTime: now.Add(time.Hour).Unix(), MsgStoredTime: now.Unix()})
+	if _, err := c.readDump(bytes.NewReader(raw)); err == nil {
+		t.Fatal("oversized dump import was accepted")
+	}
+	c.dumpLoadMu.Lock()
+	_, err = c.readDump(bytes.NewReader(raw))
+	c.dumpLoadMu.Unlock()
+	if err == nil {
+		t.Fatal("concurrent dump staging was not rejected")
 	}
 }
 

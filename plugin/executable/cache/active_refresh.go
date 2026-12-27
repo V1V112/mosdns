@@ -2498,6 +2498,7 @@ func (c *Cache) updateActiveRefreshAfterCommitReplay(
 // sequence compiler. Dump-restored refresh work can therefore be rebuilt at
 // startup without a dedicated refresh_sequence or a bootstrap client query.
 func (c *Cache) BindContinuation(next sequence.ChainWalker) error {
+	c.bindECSContinuation(next)
 	if !c.activeRefreshEnabled() || c.activeRefreshExec != nil {
 		return nil
 	}

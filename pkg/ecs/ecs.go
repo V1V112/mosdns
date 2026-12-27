@@ -191,6 +191,56 @@ func SingleOption(opt *dns.OPT) (*dns.EDNS0_SUBNET, bool) {
 	return found, true
 }
 
+// SingleOPT rejects messages with multiple EDNS OPT records. Msg.IsEdns0
+// only returns the last one and would let another ECS bypass validation.
+func SingleOPT(m *dns.Msg) (*dns.OPT, bool) {
+	for _, rr := range m.Answer {
+		if _, invalid := rr.(*dns.OPT); invalid {
+			return nil, false
+		}
+	}
+	for _, rr := range m.Ns {
+		if _, invalid := rr.(*dns.OPT); invalid {
+			return nil, false
+		}
+	}
+	var found *dns.OPT
+	for _, rr := range m.Extra {
+		if opt, ok := rr.(*dns.OPT); ok {
+			if opt == nil || found != nil {
+				return nil, false
+			}
+			found = opt
+		}
+	}
+	return found, true
+}
+
+// KeyFragment returns the canonical query ECS, or an empty fragment when
+// there is no ECS. A malformed option must never share an ordinary key.
+func KeyFragment(opt *dns.OPT) ([]byte, bool) {
+	option, valid := SingleOption(opt)
+	if !valid || option == nil {
+		return nil, valid
+	}
+	return Canonical(option, true)
+}
+
+// SourceIdentity encodes the full unmapped source address, independently of
+// any client-provided or locally generated ECS prefix.
+func SourceIdentity(addr netip.Addr) []byte {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		ip := addr.As4()
+		return append([]byte{0, 1, 32}, ip[:]...)
+	}
+	if addr.Is6() {
+		ip := addr.As16()
+		return append([]byte{0, 2, 128}, ip[:]...)
+	}
+	return nil
+}
+
 func Canonical(ecs *dns.EDNS0_SUBNET, requireZeroScope bool) ([]byte, bool) {
 	if ecs == nil || (requireZeroScope && ecs.SourceScope != 0) {
 		return nil, false

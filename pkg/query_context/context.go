@@ -233,6 +233,14 @@ func (ctx *Context) SetResponse(m *dns.Msg) {
 		ctx.upstreamOpt = nil
 	} else {
 		ctx.upstreamOpt = popOpt(m)
+		// A malformed response supplied by another plugin must not leak
+		// a second OPT to the client or become cacheable.
+		if findOpt(m) != nil {
+			for popOpt(m) != nil {
+			}
+			ctx.upstreamOpt = nil
+			ctx.MarkInvalidUpstreamECS()
+		}
 	}
 }
 

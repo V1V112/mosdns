@@ -24,16 +24,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"go.uber.org/zap"
 )
 
 type instruction struct {
 	isSimple   bool
-	isTerminal  bool
+	isTerminal bool
 	fastChecks []func(qCtx *query_context.Context) bool
 	fastExec   func(ctx context.Context, qCtx *query_context.Context) error
-	
+
 	node *ChainNode
 }
 
@@ -46,7 +47,7 @@ type NamedMatcher struct {
 type ChainNode struct {
 	PluginName string
 	// Use the new struct to store matchers.
-	Matches []NamedMatcher 
+	Matches []NamedMatcher
 
 	// At least one of E or RE must not nil.
 	// In case both are set. E is preferred.
@@ -62,7 +63,7 @@ type ChainWalker struct {
 	logger   *zap.Logger
 }
 
-func NewChainWalker(ins []instruction, chain[]*ChainNode, jumpBack *ChainWalker, logger *zap.Logger) ChainWalker {
+func NewChainWalker(ins []instruction, chain []*ChainNode, jumpBack *ChainWalker, logger *zap.Logger) ChainWalker {
 	return ChainWalker{
 		ins:      ins,
 		chain:    chain,
@@ -82,6 +83,37 @@ func (w ChainWalker) Fork() ChainWalker {
 		fork.jumpBack = &jumpBackFork
 	}
 	return fork
+}
+
+// DirectECSPolicy recognizes a single unconditional forward, optionally
+// followed by an unconditional stop. All other continuations may select an
+// upstream based on the client and must use the conservative ECS policy.
+func (w ChainWalker) DirectECSPolicy() *coremain.ForwardECSPolicy {
+	if w.jumpBack != nil || w.p >= len(w.chain) || len(w.chain)-w.p > 2 {
+		return nil
+	}
+	node := w.chain[w.p]
+	if len(node.Matches) != 0 {
+		return nil
+	}
+	forward, ok := node.E.(interface {
+		DirectECSPolicy() *coremain.ForwardECSPolicy
+	})
+	if !ok {
+		return nil
+	}
+	if w.p+1 < len(w.chain) {
+		last := w.chain[w.p+1]
+		if len(last.Matches) != 0 {
+			return nil
+		}
+		switch last.RE.(type) {
+		case ActionAccept, ActionReturn, ActionExit:
+		default:
+			return nil
+		}
+	}
+	return forward.DirectECSPolicy()
 }
 
 func (w *ChainWalker) ExecNext(ctx context.Context, qCtx *query_context.Context) error {

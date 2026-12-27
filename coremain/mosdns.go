@@ -56,6 +56,7 @@ type Mosdns struct {
 	pluginTypes   map[string]string
 	pluginsLoaded atomic.Bool
 	forwardECS    atomic.Pointer[ForwardECSPolicy]
+	ecsCache      atomic.Bool
 	pluginsReady  chan struct{}
 	readyOnce     sync.Once
 

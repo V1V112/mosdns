@@ -130,6 +130,7 @@ type RuleSource struct {
 }
 
 type NftAdd struct {
+	manager *coremain.Mosdns
 	matcher atomic.Value
 	mu      sync.RWMutex
 	sources map[string]*RuleSource
@@ -234,6 +235,7 @@ func newNftAdd(bp *coremain.BP, args any) (any, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &NftAdd{
+		manager:         bp.M(),
 		sources:         make(map[string]*RuleSource),
 		localConfigFile: cfg.LocalConfig,
 		nftArgs:         cfg.NftConfig,
@@ -310,6 +312,13 @@ func (p *NftAdd) startupNftRoutine() {
 	case <-time.After(delay):
 	case <-p.ctx.Done():
 		return
+	}
+	if p.manager != nil {
+		select {
+		case <-p.manager.PluginsReady():
+		case <-p.ctx.Done():
+			return
+		}
 	}
 
 	log.Printf("[%s] Phase 1: Preparing IP data (Streaming Mode)...", PluginType)
@@ -595,6 +604,14 @@ func (p *NftAdd) buildEbpfRuntime(ipSet *netipx.IPSet) (_ *nftEbpfRuntime, retEr
 		p.cleanupRouting()
 		return nil, err
 	}
+	ecsIsolation := p.manager != nil && p.manager.RequiresECSCacheIsolation()
+	if ecsIsolation {
+		// The TC program still references this map for DNS hijacking. Keep
+		// its ABI but allocate only an empty minimal map; UDP never fills it.
+		if m := spec.Maps["fast_dns_cache"]; m != nil {
+			m.MaxEntries = 1
+		}
+	}
 
 	for _, prog := range spec.Programs {
 		prog.Type = ebpf.SchedCLS
@@ -680,7 +697,7 @@ func (p *NftAdd) buildEbpfRuntime(ipSet *netipx.IPSet) (_ *nftEbpfRuntime, retEr
 		return nil, err
 	}
 
-	if p.nftArgs.EbpfXdp == "xdp_true" {
+	if p.nftArgs.EbpfXdp == "xdp_true" && !ecsIsolation {
 		xdpIfaceName := p.nftArgs.EbpfXdpIface
 		if xdpIfaceName == "" {
 			xdpIfaceName = p.nftArgs.EbpfIface

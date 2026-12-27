@@ -178,7 +178,7 @@ func TestForwardRejectsMalformedForwardedECSIndependently(t *testing.T) {
 	}
 }
 
-func TestForwardInvalidResponseECSRemainsUncacheableAfterOPTEdit(t *testing.T) {
+func TestForwardRejectsInvalidResponseECS(t *testing.T) {
 	u := newWrapper(0, UpstreamConfig{}, t.Name())
 	u.u = answerTestUpstream(func(_ context.Context, wire []byte) (*[]byte, error) {
 		q := new(dns.Msg)
@@ -191,11 +191,73 @@ func TestForwardInvalidResponseECSRemainsUncacheableAfterOPTEdit(t *testing.T) {
 	})
 	f := &Forward{args: &Args{Concurrent: 1}, us: []*upstreamWrapper{u}}
 	qc := query_context.NewContext(new(dns.Msg).SetQuestion("unsolicited-ecs.example.", dns.TypeA))
-	if err := f.Exec(context.Background(), qc); err != nil || !qc.InvalidUpstreamECS() {
-		t.Fatalf("unsolicited ECS was not marked invalid: %v", err)
+	if err := f.Exec(context.Background(), qc); err == nil || qc.R() != nil {
+		t.Fatalf("unsolicited ECS was accepted: %v", err)
 	}
-	qc.SetUpstreamOpt(nil)
-	if !qc.InvalidUpstreamECS() {
-		t.Fatal("removing an illegitimate response OPT cleared its validation failure")
+	// A positive response with invalid ECS must not beat even a valid negative
+	// response from another concurrent candidate, regardless of arrival order.
+	u.ecs, _ = ecs.NewHandler(ecs.Args{Preset: "203.0.113.1"})
+	u.u = answerTestUpstream(func(_ context.Context, wire []byte) (*[]byte, error) {
+		q := new(dns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			return nil, err
+		}
+		r := new(dns.Msg).SetReply(q)
+		r.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(1, 2, 3, 4)}}
+		option, _ := ecs.SingleOption(q.IsEdns0())
+		option.Address = net.ParseIP("198.51.100.0")
+		r.Extra = append(r.Extra, q.IsEdns0())
+		return pool.PackBuffer(r)
+	})
+	valid := newWrapper(1, UpstreamConfig{}, t.Name())
+	valid.u = answerTestUpstream(func(_ context.Context, wire []byte) (*[]byte, error) {
+		q := new(dns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			return nil, err
+		}
+		return pool.PackBuffer(new(dns.Msg).SetRcode(q, dns.RcodeNameError))
+	})
+	f = &Forward{args: &Args{Concurrent: 2}, us: []*upstreamWrapper{u, valid}}
+	qc = query_context.NewContext(new(dns.Msg).SetQuestion("invalid-winner.example.", dns.TypeA))
+	if err := f.Exec(context.Background(), qc); err != nil || qc.R() == nil || qc.R().Rcode != dns.RcodeNameError || qc.InvalidUpstreamECS() {
+		t.Fatalf("invalid positive ECS beat a valid response: %v", err)
+	}
+	if sent, _ := qc.ForwardECS(); sent != nil {
+		t.Fatal("discarded response polluted the selected upstream metadata")
+	}
+}
+
+func TestForwardRejectsMultipleOPTRecords(t *testing.T) {
+	bad := newWrapper(0, UpstreamConfig{}, t.Name())
+	bad.ecs, _ = ecs.NewHandler(ecs.Args{Preset: "203.0.113.1"})
+	bad.u = answerTestUpstream(func(_ context.Context, wire []byte) (*[]byte, error) {
+		q := new(dns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			return nil, err
+		}
+		r := new(dns.Msg).SetReply(q)
+		r.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(1, 2, 3, 4)}}
+		wrong := ecs.CopyOPT(q.IsEdns0())
+		wrong.Option[0].(*dns.EDNS0_SUBNET).Address = net.ParseIP("198.51.100.0")
+		r.Extra = append(r.Extra, wrong, ecs.CopyOPT(q.IsEdns0()))
+		return pool.PackBuffer(r)
+	})
+	good := newWrapper(1, UpstreamConfig{}, t.Name())
+	good.u = answerTestUpstream(func(_ context.Context, wire []byte) (*[]byte, error) {
+		q := new(dns.Msg)
+		if err := q.Unpack(wire); err != nil {
+			return nil, err
+		}
+		return pool.PackBuffer(new(dns.Msg).SetRcode(q, dns.RcodeNameError))
+	})
+	f := &Forward{args: &Args{Concurrent: 1}, us: []*upstreamWrapper{bad}}
+	qc := query_context.NewContext(new(dns.Msg).SetQuestion("duplicate-opt.example.", dns.TypeA))
+	if err := f.Exec(context.Background(), qc); err == nil || qc.R() != nil {
+		t.Fatal("response with multiple OPT records was accepted")
+	}
+	f = &Forward{args: &Args{Concurrent: 2}, us: []*upstreamWrapper{bad, good}}
+	qc = query_context.NewContext(new(dns.Msg).SetQuestion("duplicate-opt.example.", dns.TypeA))
+	if err := f.Exec(context.Background(), qc); err != nil || qc.R() == nil || qc.R().Rcode != dns.RcodeNameError {
+		t.Fatalf("malformed response won selection: %v", err)
 	}
 }

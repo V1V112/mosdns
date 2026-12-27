@@ -2839,7 +2839,10 @@ func TestDumpRestoreExpiredPartialAdmissionStartsNewWindow(t *testing.T) {
 func TestDumpRestorePopularityCapPrefersPersistedHeat(t *testing.T) {
 	sourcePolicy := activeRefreshTrackingPolicyForTest(2)
 	sourcePolicy.HeatHalfLife = 3600
-	source := newDormantActiveCache(t, &Args{Size: 16, ActiveRefresh: sourcePolicy}, Opts{})
+	// The backing cache is sharded with a randomized hash. Give both keys
+	// room even if they collide; only the active metadata cap is under test.
+	const size = 2 * shardCount
+	source := newDormantActiveCache(t, &Args{Size: size, ActiveRefresh: sourcePolicy}, Opts{})
 	defer source.Close()
 	hotKey, _, hot := seedTrackedEntry(t, source, "restore-hotter.example.", time.Hour, 0)
 	coldKey, _, cold := seedTrackedEntry(t, source, "restore-newer-but-colder.example.", time.Hour, 0)
@@ -2851,6 +2854,10 @@ func TestDumpRestorePopularityCapPrefersPersistedHeat(t *testing.T) {
 	source.activeMu.Lock()
 	hotMeta := source.activeMeta[hotKey]
 	coldMeta := source.activeMeta[coldKey]
+	if hotMeta == nil || coldMeta == nil {
+		source.activeMu.Unlock()
+		t.Fatal("failed to track both source entries")
+	}
 	hotMeta.heat, hotMeta.heatAt = 100, now
 	coldMeta.heat, coldMeta.heatAt = 2, now
 	hotMeta.heatObserved = hot.item.activityState().realAccessCount.Load()
@@ -2864,7 +2871,7 @@ func TestDumpRestorePopularityCapPrefersPersistedHeat(t *testing.T) {
 	dumpBytes := append([]byte(nil), buf.Bytes()...)
 	targetPolicy := activeRefreshTrackingPolicyForTest(1)
 	targetPolicy.HeatHalfLife = 3600
-	target := newDormantActiveCache(t, &Args{Size: 16, ActiveRefresh: targetPolicy}, Opts{})
+	target := newDormantActiveCache(t, &Args{Size: size, ActiveRefresh: targetPolicy}, Opts{})
 	defer target.Close()
 	target.bindActiveRefreshReplay(sequence.ChainWalker{})
 	if n, err := target.readDump(bytes.NewReader(dumpBytes)); err != nil || n != 2 {
@@ -2883,7 +2890,7 @@ func TestDumpRestorePopularityCapPrefersPersistedHeat(t *testing.T) {
 
 	clockPolicy := activeRefreshTrackingPolicyForTest(2)
 	clockPolicy.HeatHalfLife = 3600
-	clockTarget := newDormantActiveCache(t, &Args{Size: 16, ActiveRefresh: clockPolicy}, Opts{})
+	clockTarget := newDormantActiveCache(t, &Args{Size: size, ActiveRefresh: clockPolicy}, Opts{})
 	defer clockTarget.Close()
 	clockTarget.bindActiveRefreshReplay(sequence.ChainWalker{})
 	if n, err := clockTarget.readDump(bytes.NewReader(dumpBytes)); err != nil || n != 2 {

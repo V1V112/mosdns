@@ -40,10 +40,11 @@ type FastCacheArgs struct {
 }
 
 type resolvedFastCacheMode struct {
-	kernel        bool
-	userspace     bool
-	legacy        bool
-	userspaceSize int
+	kernel         bool
+	userspace      bool
+	legacy         bool
+	userspaceSize  int
+	deferUserspace bool
 }
 
 func normalizeFastCacheArgs(a *FastCacheArgs) (resolvedFastCacheMode, error) {
@@ -266,7 +267,7 @@ func newFastCacheWithDeps(mode resolvedFastCacheMode, logger *zap.Logger, deps f
 	}
 	fc.kernelActive.Store(mode.kernel)
 
-	if mode.userspace {
+	if mode.userspace && !mode.deferUserspace {
 		if err := fc.enableUserspace(mode.userspaceSize); err != nil {
 			cancel()
 			return nil, err

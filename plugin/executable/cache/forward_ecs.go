@@ -9,14 +9,14 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
 )
 
-// legacyEnableECSSuffix namespaces keys written by the original enable_ecs
-// mode. Its client and identity fields have the same wire layout as a forward
-// policy suffix, but a reserved 16-byte namespace separates it from configured
-// policy digests and makes the fallback identity unambiguous.
-const legacyEnableECSSuffix = "mosdns-legacyecs"
+// legacyEnableECSSuffix is used for enable_ecs without a registered ECS handler.
+// Version 2 always records the source address, even if query ECS is present.
+// Earlier keys lacked this identity and cannot safely be reused.
+const legacyEnableECSSuffix = "mosdns-legacy-v2"
 
 // Full-length explicit ECS can have the same bytes as the source-address
 // fallback used by the historical enable_ecs format. Without enable_ecs its
@@ -92,12 +92,24 @@ func decodeDumpECS(k key, opt *dns.OPT, entry *CachedEntry) (*cachedECS, bool) {
 		}
 	}
 	if !entry.GetAddedEcs() {
-		return nil, !entry.GetForwardedEcs() && len(entry.GetSentEcs()) == 0
+		if entry.GetForwardedEcs() || len(entry.GetSentEcs()) != 0 {
+			return nil, false
+		}
+		// Without recorded sent ECS, only the original query prefix can
+		// establish the provenance of a response ECS in an older dump.
+		if response != nil {
+			prefix, _ := ecs.Canonical(response, false)
+			return nil, base != "" && base == string(prefix)
+		}
+		return nil, true
 	}
 	if len(suffix) == 0 || len(entry.GetSentEcs()) == 0 {
 		return nil, false
 	}
 	if query, valid := decodeECSFragment(entry.GetSentEcs()); !valid || query == nil {
+		return nil, false
+	}
+	if base != "" && base != string(entry.GetSentEcs()) {
 		return nil, false
 	}
 	if entry.GetForwardedEcs() {
@@ -114,11 +126,7 @@ func decodeDumpECS(k key, opt *dns.OPT, entry *CachedEntry) (*cachedECS, bool) {
 }
 
 func ecsOptionFragment(opt *dns.OPT) ([]byte, bool) {
-	option, valid := ecs.SingleOption(opt)
-	if !valid || option == nil {
-		return nil, valid
-	}
-	return ecs.Canonical(option, true)
+	return ecs.KeyFragment(opt)
 }
 
 // decodeECSFragment restores a canonical key prefix, rejecting malformed dump
@@ -223,67 +231,82 @@ func (c *Cache) cachedECSMatchesPolicy(k key, v *item) bool {
 	if v == nil || v.addedECS != (v.sentECS != nil) || (v.forwardedECS && v.sentECS == nil) || !c.currentForwardECSKey(k) {
 		return false
 	}
-	policy := c.forwardPolicy()
-	if policy == nil {
-		if v.sentECS == nil {
-			return true
-		}
-		// Legacy ECS handlers used to echo a client ECS without recording that
-		// provenance. The cache now records it on the same tagged key so dump
-		// restore and cache hits can reproduce the validated echo.
-		if !c.args.EnableECS || !v.forwardedECS {
-			return false
-		}
-		_, suffix, _ := keyECSParts(k)
-		if len(suffix) < 18 {
-			return false
-		}
-		_, client, _, valid := parseForwardECSKey([]byte(suffix))
-		expected, canonical := ecs.Canonical(client, true)
-		return valid && canonical && bytes.Equal(expected, v.sentECS.bytes()) &&
-			ecs.ValidateResponse(v.sentECS.queryOPT(), v.upstreamOpt)
-	}
 	if v.sentECS == nil && v.upstreamOpt == nil {
 		return true
 	}
 	base, suffix, _ := keyECSParts(k)
+	if v.sentECS == nil {
+		option, valid := ecs.SingleOption(v.upstreamOpt)
+		if !valid || option == nil {
+			return valid
+		}
+		prefix, valid := ecs.Canonical(option, false)
+		return valid && base != "" && base == string(prefix)
+	}
 	_, client, addr, valid := parseForwardECSKey([]byte(suffix))
 	if !valid {
 		return false
 	}
-	if v.sentECS != nil {
-		if v.forwardedECS {
-			expected, valid := ecs.Canonical(client, true)
-			return valid && bytes.Equal(expected, v.sentECS.bytes())
-		}
-		return policy.AllowsLocalECS(v.sentECS.bytes(), addr)
+	prefix := v.sentECS.bytes()
+	if (base != "" && base != string(prefix)) || !ecs.ValidateResponse(v.sentECS.queryOPT(), v.upstreamOpt) {
+		return false
 	}
-	// An earlier handler may have installed ECS before forward. Validate
-	// legacy response metadata in the new namespace against its possible
-	// inputs as well, even though forward did not add that ECS itself.
-	option, valid := ecs.SingleOption(v.upstreamOpt)
-	if !valid || option == nil {
-		return valid
+	if v.forwardedECS {
+		expected, valid := ecs.Canonical(client, true)
+		return valid && bytes.Equal(expected, prefix)
 	}
-	prefix, valid := ecs.Canonical(option, false)
-	return valid && allowsExistingECS(policy, base, client, addr, prefix)
+	policy := c.forwardPolicy()
+	return base == string(prefix) || (policy != nil && policy.AllowsLocalECS(prefix, addr))
 }
 
 func allowsExistingECS(policy *coremain.ForwardECSPolicy, base string, client *dns.EDNS0_SUBNET, addr netip.Addr, prefix []byte) bool {
-	if base == string(prefix) {
-		return true
+	if base != "" {
+		return base == string(prefix)
 	}
 	if clientPrefix, valid := ecs.Canonical(client, true); valid && bytes.Equal(clientPrefix, prefix) {
 		return true
 	}
-	return policy.AllowsLocalECS(prefix, addr)
+	return policy != nil && policy.AllowsLocalECS(prefix, addr)
 }
 
 func (c *Cache) forwardPolicy() *coremain.ForwardECSPolicy {
 	if c.manager != nil {
-		return c.manager.ForwardECSPolicy()
+		global := c.manager.CacheECSPolicy(true)
+		if !c.args.EnableECS && c.activeRefreshExec == nil {
+			if binding := c.ecsBinding.Load(); binding != nil && binding.policy != nil {
+				if global != nil || binding.policy.HasECS() {
+					return binding.policy
+				}
+			}
+		}
+		return global
 	}
 	return nil
+}
+
+type cacheECSBinding struct {
+	policy *coremain.ForwardECSPolicy
+}
+
+// Once a cache is used by different or unknown continuations, keep the
+// conservative policy for its lifetime. Binding runs before plugin readiness.
+func (c *Cache) bindECSContinuation(next sequence.ChainWalker) {
+	if c.manager == nil || c.args.EnableECS || c.activeRefreshExec != nil {
+		return
+	}
+	policy := next.DirectECSPolicy()
+	for {
+		old := c.ecsBinding.Load()
+		if old != nil {
+			if old.policy == nil || (policy != nil && old.policy.Digest == policy.Digest) {
+				return
+			}
+			policy = nil
+		}
+		if c.ecsBinding.CompareAndSwap(old, &cacheECSBinding{policy: policy}) {
+			return
+		}
+	}
 }
 
 // Startup loads the dump before the full plugin configuration is known. Once
@@ -371,34 +394,24 @@ func (c *Cache) replayMatchesKey(k key, qCtx *query_context.Context) bool {
 // but changing the original client ECS/address must not populate the old key.
 func (c *Cache) prepareCacheEntryForKey(k key, qCtx *query_context.Context, allowTransientFailure bool) (*preparedCacheEntry, bool) {
 	policy := c.forwardPolicy()
-	queryOpt, forwarded := qCtx.ForwardECS()
-	if policy == nil {
-		// Unmanaged programmatic forward instances cannot supply a namespace
-		// before lookup. Never publish their locally generated ECS response
-		// under a shared legacy key, even without a response ECS option.
-		if queryOpt != nil || !c.currentForwardECSKey(k) {
-			return nil, false
-		}
-		if c.args.EnableECS && qCtx.EchoedClientECS() {
-			// Older ECS handlers echo without setting ForwardECS. Record the
-			// validated client ECS now so cache hits and dump restores can
-			// reproduce that exact response option.
-			if _, valid := ecs.SingleOption(qCtx.ClientOpt()); !valid {
-				return nil, false
-			}
-			qCtx.SetForwardECS(copyOPT(qCtx.ClientOpt()), true)
-		}
-		return c.prepareCacheEntry(qCtx, allowTransientFailure)
-	}
 	if !c.currentForwardECSKey(k) {
 		return nil, false
+	}
+	queryOpt, forwarded := qCtx.ForwardECS()
+	if policy == nil && !c.args.EnableECS {
+		// There is no client provenance in ordinary keys. A locally ECS-added
+		// or client-forwarded response must not populate this shared key.
+		if queryOpt != nil {
+			return nil, false
+		}
+		return c.prepareCacheEntry(qCtx, allowTransientFailure)
 	}
 	base, suffix, _ := keyECSParts(k)
 	_, client, addr, valid := parseForwardECSKey([]byte(suffix))
 	if !valid {
 		return nil, false
 	}
-	if policy.Forward || c.args.EnableECS {
+	if c.args.EnableECS || policy.UsesClientECS() {
 		actual, valid := ecsOptionFragment(qCtx.ClientOpt())
 		var expected []byte
 		if client != nil {
@@ -408,8 +421,14 @@ func (c *Cache) prepareCacheEntryForKey(k key, qCtx *query_context.Context, allo
 			return nil, false
 		}
 	}
-	if (policy.Send || c.args.EnableECS) && addr != qCtx.ServerMeta.ClientAddr.Unmap().WithZone("") {
+	if (c.args.EnableECS || policy.UsesClientAddress()) && addr != qCtx.ServerMeta.ClientAddr.Unmap().WithZone("") {
 		return nil, false
+	}
+	if queryOpt == nil && (c.args.EnableECS || policy != nil) && qCtx.EchoedClientECS() {
+		// A legacy handler can echo a validated client ECS without recording
+		// its provenance. Retain it for this cache and any enclosing cache.
+		qCtx.SetForwardECS(copyOPT(qCtx.ClientOpt()), true)
+		queryOpt, forwarded = qCtx.ForwardECS()
 	}
 	if forwarded {
 		actual, valid := ecsOptionFragment(queryOpt)
@@ -417,18 +436,26 @@ func (c *Cache) prepareCacheEntryForKey(k key, qCtx *query_context.Context, allo
 			return nil, false
 		}
 		expected, _ := ecs.Canonical(client, true)
-		if !bytes.Equal(actual, expected) {
+		if !bytes.Equal(actual, expected) || (base != "" && base != string(actual)) {
 			return nil, false
 		}
 	} else if queryOpt != nil {
 		actual, valid := ecsOptionFragment(queryOpt)
-		if !valid || !policy.AllowsLocalECS(actual, addr) {
+		if !valid || (base != "" && base != string(actual)) || (base == "" && (policy == nil || !policy.AllowsLocalECS(actual, addr))) {
 			return nil, false
 		}
 	} else {
 		actual, valid := ecsOptionFragment(qCtx.QOpt())
 		if !valid || (len(actual) != 0 && !allowsExistingECS(policy, base, client, addr, actual)) {
 			return nil, false
+		}
+		if len(actual) != 0 && base == "" {
+			// A legacy handler downstream of this cache installed ECS. Preserve
+			// the actual sent prefix even when there was no ECS in the response.
+			// An enclosing cache can then validate a hit without a mutated QOpt.
+			sent := newCachedECS(actual).queryOPT()
+			local := policy != nil && policy.AllowsLocalECS(actual, addr)
+			qCtx.SetForwardECS(sent, !local)
 		}
 	}
 	return c.prepareCacheEntry(qCtx, allowTransientFailure)

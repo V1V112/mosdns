@@ -26,6 +26,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
@@ -75,7 +76,10 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 		return next.ExecNext(ctx, qCtx)
 	}
 
-	qName := key(q.Question[0].Name)
+	qName, valid := s.decisionKey(qCtx, next)
+	if !valid {
+		return next.ExecNext(ctx, qCtx)
+	}
 	if qtype == s.prefer {
 		nextWalker := next.Fork()
 		err := nextWalker.ExecNext(ctx, qCtx)
@@ -168,6 +172,64 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 			return err
 		}
 	}
+}
+
+// decisionKey isolates the cached availability of the preferred address type
+// using the same query ECS, original client ECS and source identity as the
+// response cache. A direct forward can omit inputs it cannot use.
+func (s *Selector) decisionKey(qCtx *query_context.Context, next sequence.ChainWalker) (key, bool) {
+	q := qCtx.Q()
+	opt, single := ecs.SingleOPT(q)
+	base, valid := ecs.KeyFragment(opt)
+	if !single || !valid {
+		return "", false
+	}
+	policy := next.DirectECSPolicy()
+	conservative := false
+	if s.BQ != nil && s.M() != nil {
+		if !s.M().PluginsLoaded() {
+			return "", false
+		}
+		if policy == nil {
+			conservative = s.M().RequiresECSCacheIsolation()
+			policy = s.M().CacheECSPolicy(true)
+		}
+	}
+	var client, identity []byte
+	// A programmatic selector may receive ECS without a registered handler.
+	if policy == nil && !conservative {
+		client, valid = ecs.KeyFragment(qCtx.ClientOpt())
+		if !valid {
+			return "", false
+		}
+		conservative = len(client) != 0 || len(base) != 0
+	}
+	if conservative || policy.UsesClientECS() {
+		client, valid = ecs.KeyFragment(qCtx.ClientOpt())
+		if !valid {
+			return "", false
+		}
+	}
+	if conservative || policy.UsesClientAddress() {
+		identity = ecs.SourceIdentity(qCtx.ServerMeta.ClientAddr)
+	}
+	if !conservative && (policy == nil || !policy.HasECS()) && len(base) == 0 {
+		return key(q.Question[0].Name), true
+	}
+	buf := append([]byte(q.Question[0].Name), 0, byte(q.Question[0].Qclass>>8), byte(q.Question[0].Qclass))
+	if policy != nil {
+		buf = append(buf, 1)
+		buf = append(buf, policy.Digest[:]...)
+	} else {
+		buf = append(buf, 0)
+	}
+	buf = append(buf, byte(len(base)))
+	buf = append(buf, base...)
+	buf = append(buf, byte(len(client)))
+	buf = append(buf, client...)
+	buf = append(buf, byte(len(identity)))
+	buf = append(buf, identity...)
+	return key(string(buf)), true
 }
 
 func (s *Selector) Close() error {

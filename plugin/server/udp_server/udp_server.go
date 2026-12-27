@@ -184,7 +184,7 @@ func applyFastAccelSelection(regs []*fastAccelRegistration) (selected int, entri
 	for _, r := range regs {
 		on := !r.closed.Load() && (r.explicit || (!anyExplicit && r.port == 53))
 		r.enabled.Store(on)
-		kernelActive := on && (r.manager == nil || r.manager.ForwardECSPolicy() == nil)
+		kernelActive := on && (r.manager == nil || !r.manager.RequiresECSCacheIsolation())
 		r.fc.setKernelActive(kernelActive)
 		if !on {
 			continue
@@ -261,7 +261,7 @@ func (h *fastHandler) Handle(ctx context.Context, q *dns.Msg, meta server.QueryM
 	meta.ClientAddr = meta.ClientAddr.Unmap()
 	payload := h.next.Handle(ctx, q, meta, pack)
 	cacheActive := h.explicitUserspace || h.fastAccel == nil || h.fastAccel.active()
-	if h.manager != nil && (!h.manager.PluginsLoaded() || h.manager.ForwardECSPolicy() != nil) {
+	if h.manager != nil && (!h.manager.PluginsLoaded() || h.manager.RequiresECSCacheIsolation()) {
 		cacheActive = false
 	}
 
@@ -472,8 +472,8 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 
 	// Keep the early policy stage even if the question-only cache is disabled.
 	policyUserspace, policyLegacy := mode.userspace && !mode.legacy, mode.legacy
-	if bp.M().ForwardECSPolicy() != nil && (mode.kernel || mode.userspace || mode.legacy) {
-		bp.L().Info("UDP fast cache disabled for per-upstream ECS")
+	if bp.M().RequiresECSCacheIsolation() && (mode.kernel || mode.userspace || mode.legacy) {
+		bp.L().Info("UDP fast cache disabled for ECS isolation")
 		mode = resolvedFastCacheMode{}
 	}
 	var sw15 SwitchPlugin
@@ -483,6 +483,9 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 	if mode.legacy && sw15 != nil {
 		mode.userspace = true
 	}
+	// The final ECS policy is only known after all plugins have loaded.
+	// Avoid allocating a question-only table that will be disabled later.
+	mode.deferUserspace = mode.userspace && !bp.M().PluginsLoaded()
 
 	runtimeCtx, cancel := context.WithCancel(context.Background())
 	s := &UdpServer{args: args, c: c, cancel: cancel}
@@ -523,6 +526,20 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 		}
 		wrappedHandler = wrappedFastHandler
 	}
+	if mode.deferUserspace && s.fastCache != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			select {
+			case <-runtimeCtx.Done():
+				return
+			case <-bp.M().PluginsReady():
+			}
+			if !bp.M().RequiresECSCacheIsolation() {
+				s.fastCache.requestUserspaceEnable()
+			}
+		}()
+	}
 
 	// Keep the policy pre-fast stage independent from cache storage. switch15
 	// users retain their early marks/reject behavior even in off/kernel mode.
@@ -547,7 +564,7 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 				return
 			case <-bp.M().PluginsReady():
 			}
-			if bp.M().ForwardECSPolicy() != nil || s.fastAccel == nil || !s.fastAccel.active() {
+			if bp.M().RequiresECSCacheIsolation() || s.fastAccel == nil || !s.fastAccel.active() {
 				return
 			}
 			runFastRefreshRuntime(runtimeCtx, wrappedFastHandler, s.fastCache, bp.L())
@@ -669,7 +686,7 @@ func buildFastBypass(
 	dependenciesResolved := false
 
 	return func(reqLen int, buf []byte, remoteAddr netip.AddrPort) (int, int, uint64, string, uint32) {
-		cacheAllowed := bp.M().PluginsLoaded() && bp.M().ForwardECSPolicy() == nil
+		cacheAllowed := bp.M().PluginsLoaded() && !bp.M().RequiresECSCacheIsolation()
 		// An explicit userspace cache is private to this server. Other fast-path
 		// work must wait for and respect the cross-server landing decision.
 		if !explicitUserspace && fastAccel != nil && !fastAccel.active() {

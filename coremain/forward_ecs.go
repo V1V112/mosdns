@@ -11,16 +11,17 @@ import (
 	"github.com/miekg/dns"
 )
 
-// ForwardECSPolicy describes which request inputs can affect per-upstream ECS.
+// ForwardECSPolicy describes which request inputs can affect ECS.
 // The digest namespaces cache entries across effective ECS configuration changes.
 type ForwardECSPolicy struct {
-	Digest  [16]byte
-	Forward bool
-	Send    bool
-	enabled bool
-	presets map[string]struct{}
-	send4   [33]bool
-	send6   [129]bool
+	Digest       [16]byte
+	Forward      bool
+	Send         bool
+	enabled      bool
+	conservative bool
+	presets      map[string]struct{}
+	send4        [33]bool
+	send6        [129]bool
 }
 
 // RegisterForwardECS is called during plugin initialization with the effective
@@ -46,9 +47,36 @@ func (m *Mosdns) RegisterForwardECS(tag string, upstreams []UpstreamOverrideConf
 	m.registerECSInputs("forward", data, forward, send, true, localArgs)
 }
 
+// DirectForwardECSPolicy describes one unconditionally selected forwarder.
+// It can omit unrelated global ECS inputs since there is no client-based
+// upstream selection outside this forwarder.
+func DirectForwardECSPolicy(tag string, upstreams []UpstreamOverrideConfig) *ForwardECSPolicy {
+	p := new(ForwardECSPolicy)
+	for _, u := range upstreams {
+		if u.Enabled && u.ECS != nil {
+			p.enabled = true
+			p.Forward = p.Forward || u.ECS.Forward
+			p.Send = p.Send || (u.ECS.Send && u.ECS.Preset == "")
+			p.registerLocalPrefix(*u.ECS)
+		}
+	}
+	h := sha256.New()
+	h.Write([]byte("direct-forward-ecs-v1\x00"))
+	data, _ := json.Marshal(struct {
+		Tag       string
+		Upstreams []UpstreamOverrideConfig
+	}{tag, upstreams})
+	h.Write(data)
+	copy(p.Digest[:], h.Sum(nil))
+	return p
+}
+
+func (p *ForwardECSPolicy) HasECS() bool            { return p != nil && p.enabled }
+func (p *ForwardECSPolicy) UsesClientECS() bool     { return p != nil && (p.Forward || p.conservative) }
+func (p *ForwardECSPolicy) UsesClientAddress() bool { return p != nil && (p.Send || p.conservative) }
+
 // RegisterECSHandler also accounts for ECS installed by a standalone handler
-// before a forward. In a legacy-only installation this does not change the
-// cache policy or namespace.
+// before a forward. Legacy-only caches opt into its namespace with enable_ecs.
 func (m *Mosdns) RegisterECSHandler(tag string, args ecs.Args) {
 	if !args.Forward && !args.Send && args.Preset == "" {
 		return
@@ -68,10 +96,10 @@ func (m *Mosdns) RegisterECSForwarder() {
 func (m *Mosdns) registerECSInputs(kind string, data []byte, forward, send, enabled bool, localArgs []ecs.Args) {
 	for {
 		old := m.forwardECS.Load()
-		policy := &ForwardECSPolicy{Forward: forward, Send: send, enabled: enabled}
+		policy := &ForwardECSPolicy{Forward: forward, Send: send, enabled: enabled, conservative: true}
 		h := sha256.New()
 		// Version the namespace when the meaning of an ECS cache key changes.
-		h.Write([]byte("forward-ecs-v2\x00"))
+		h.Write([]byte("forward-ecs-v3\x00"))
 		if old != nil {
 			h.Write(old.Digest[:])
 			policy.Forward = policy.Forward || old.Forward
@@ -154,9 +182,27 @@ func (p *ForwardECSPolicy) AllowsLocalECS(prefix []byte, addr netip.Addr) bool {
 }
 
 func (m *Mosdns) ForwardECSPolicy() *ForwardECSPolicy {
+	return m.CacheECSPolicy(false)
+}
+
+// CacheECSPolicy also exposes standalone ECS settings when a caller needs
+// to account for legacy handlers. ForwardECSPolicy retains its original
+// meaning for callers interested only in independent upstream ECS.
+func (m *Mosdns) CacheECSPolicy(enableECS bool) *ForwardECSPolicy {
 	policy := m.forwardECS.Load()
-	if policy != nil && policy.enabled {
+	if policy != nil && (policy.enabled || enableECS) {
 		return policy
 	}
 	return nil
+}
+
+// RegisterECSCache records that a configured cache isolates client ECS/address.
+func (m *Mosdns) RegisterECSCache() {
+	m.ecsCache.Store(true)
+}
+
+// RequiresECSCacheIsolation disables question-only acceleration whenever an
+// ECS handler or an enable_ecs cache can depend on inputs outside the question.
+func (m *Mosdns) RequiresECSCacheIsolation() bool {
+	return m.ecsCache.Load() || m.forwardECS.Load() != nil
 }
