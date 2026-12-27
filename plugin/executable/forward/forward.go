@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
@@ -66,11 +67,12 @@ type Args struct {
 }
 
 type UpstreamConfig struct {
-	Tag                  string `yaml:"tag"`
-	Addr                 string `yaml:"addr"` // Required.
-	DialAddr             string `yaml:"dial_addr"`
-	IdleTimeout          int    `yaml:"idle_timeout"`
-	UpstreamQueryTimeout int    `yaml:"upstream_query_timeout"` // New option for upstream timeout.
+	Tag                  string    `yaml:"tag"`
+	Addr                 string    `yaml:"addr"` // Required.
+	ECS                  *ecs.Args `yaml:"ecs"`
+	DialAddr             string    `yaml:"dial_addr"`
+	IdleTimeout          int       `yaml:"idle_timeout"`
+	UpstreamQueryTimeout int       `yaml:"upstream_query_timeout"` // New option for upstream timeout.
 
 	// Deprecated: This option has no affect.
 	// TODO: (v6) Remove this option.
@@ -96,7 +98,7 @@ func Init(bp *coremain.BP, args any) (any, error) {
 			UpstreamQueryTimeout: u.UpstreamQueryTimeout, EnablePipeline: u.EnablePipeline,
 			EnableHTTP3: u.EnableHTTP3, InsecureSkipVerify: u.InsecureSkipVerify,
 			Socks5: u.Socks5, SoMark: u.SoMark, BindToDevice: u.BindToDevice,
-			Bootstrap: u.Bootstrap, BootstrapVer: u.BootstrapVer,
+			Bootstrap: u.Bootstrap, BootstrapVer: u.BootstrapVer, ECS: u.ECS,
 		})
 	}
 	coremain.RegisterUpstreamDefaults(bp.Tag(), PluginType, defaults)
@@ -112,7 +114,7 @@ func Init(bp *coremain.BP, args any) (any, error) {
 				EnablePipeline: o.EnablePipeline, EnableHTTP3: o.EnableHTTP3,
 				InsecureSkipVerify: o.InsecureSkipVerify, Socks5: o.Socks5,
 				SoMark: o.SoMark, BindToDevice: o.BindToDevice,
-				Bootstrap: o.Bootstrap, BootstrapVer: o.BootstrapVer,
+				Bootstrap: o.Bootstrap, BootstrapVer: o.BootstrapVer, ECS: bp.M().EffectiveUpstreamECS(bp.Tag(), o),
 			})
 		}
 		if len(activeUpstreams) > 0 {
@@ -127,6 +129,11 @@ func Init(bp *coremain.BP, args any) (any, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	effective := make([]coremain.UpstreamOverrideConfig, 0, len(a.Upstreams))
+	for _, u := range a.Upstreams {
+		effective = append(effective, coremain.UpstreamOverrideConfig{Tag: u.Tag, Addr: u.Addr, Enabled: true, ECS: u.ECS})
+	}
+	bp.M().RegisterForwardECS(bp.Tag(), effective)
 	return f, nil
 }
 
@@ -193,6 +200,14 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 		applyGlobal(&c)
 
 		uw := newWrapper(i, c, opt.MetricsTag)
+		if c.ECS != nil {
+			handler, err := ecs.NewHandler(*c.ECS)
+			if err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("upstream #%d (%s) ECS: %w", i, c.Tag, err)
+			}
+			uw.ecs = handler
+		}
 		uOpt := upstream.Opt{
 			DialAddr:       c.DialAddr,
 			Socks5:         c.Socks5,
@@ -242,12 +257,8 @@ func (f *Forward) RegisterMetricsTo(r prometheus.Registerer) error {
 }
 
 func (f *Forward) Exec(ctx context.Context, qCtx *query_context.Context) (err error) {
-	r, err := f.exchange(ctx, qCtx, f.us)
-	if err != nil {
-		return err
-	}
-	qCtx.SetResponse(r)
-	return nil
+	_, err = f.exchange(ctx, qCtx, f.us)
+	return err
 }
 
 // QuickConfigureExec format: [upstream_tag]...
@@ -267,12 +278,8 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 		}
 	}
 	var execFunc sequence.ExecutableFunc = func(ctx context.Context, qCtx *query_context.Context) error {
-		r, err := f.exchange(ctx, qCtx, us)
-		if err != nil {
-			return err
-		}
-		qCtx.SetResponse(r)
-		return nil
+		_, err := f.exchange(ctx, qCtx, us)
+		return err
 	}
 	return execFunc, nil
 }
@@ -290,6 +297,9 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	}
 
 	query := qCtx.Q()
+	if _, valid := ecs.ValidatedQuery(query.IsEdns0()); !valid {
+		return nil, errors.New("invalid query ECS")
+	}
 	queryPayload, err := pool.PackBuffer(query)
 	if err != nil {
 		return nil, err
@@ -303,21 +313,75 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	concurrent = min(concurrent, maxConcurrentQueries, len(us))
 
 	type res struct {
-		r   *dns.Msg
-		err error
+		r         *dns.Msg
+		err       error
+		queryOpt  *dns.OPT // only set when this upstream added ECS
+		forwarded bool
+	}
+	selectResponse := func(result res) (*dns.Msg, error) {
+		valid := true
+		if result.queryOpt == nil {
+			valid = ecs.ValidateResponse(query.IsEdns0(), result.r.IsEdns0())
+		}
+		qCtx.SetResponse(result.r)
+		if result.queryOpt != nil {
+			qCtx.SetForwardECS(result.queryOpt, result.forwarded)
+		} else if !valid {
+			qCtx.MarkInvalidUpstreamECS()
+		}
+		return result.r, nil
 	}
 
 	resChan := make(chan res)
 	done := make(chan struct{})
 	defer close(done)
 
-	var fallbackResp, otherResp *dns.Msg
+	var fallbackResp, otherResp res
 	var firstErr error
 
 	r := rand.Intn(len(us))
 	for i := 0; i < concurrent; i++ {
 		u := us[(r+i)%len(us)]
-		qc := copyPayload(queryPayload)
+		// Only a query that actually gains ECS requires a private DNS message.
+		// Build it before launching the goroutine so workers never access qCtx.
+		var qc *[]byte
+		var queryOpt *dns.OPT
+		var forwarded bool
+		if u.ecs != nil && len(query.Question) == 1 {
+			option, fromClient := u.ecs.Select(qCtx.QOpt(), qCtx.ClientOpt(), query.Question[0].Qclass, qCtx.ServerMeta.ClientAddr)
+			if option != nil {
+				var packErr error
+				if fromClient {
+					subnet, valid := ecs.ValidatedQuery(qCtx.ClientOpt())
+					if !valid || subnet == nil {
+						packErr = errors.New("invalid client ECS")
+					} else {
+						option = ecs.CloneSubnet(subnet)
+					}
+				}
+				if packErr == nil {
+					private := query.Copy()
+					queryOpt = private.IsEdns0()
+					queryOpt.Option = append(queryOpt.Option, option)
+					forwarded = fromClient
+					qc, packErr = pool.PackBuffer(private)
+				}
+				if packErr != nil {
+					// Report packing failure like an upstream failure, without
+					// changing the number or ordering of selected upstreams.
+					go func() {
+						select {
+						case resChan <- res{err: packErr}:
+						case <-done:
+						}
+					}()
+					continue
+				}
+			}
+		}
+		if qc == nil {
+			qc = copyPayload(queryPayload)
+		}
 
 		upstreamTimeout := time.Duration(u.cfg.UpstreamQueryTimeout) * time.Millisecond
 		if upstreamTimeout == 0 {
@@ -342,7 +406,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 				}
 			}
 			select {
-			case resChan <- res{r: r, err: err}:
+			case resChan <- res{r: r, err: err, queryOpt: queryOpt, forwarded: forwarded}:
 			case <-done:
 			}
 		}()
@@ -350,8 +414,8 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 
 	for i := 0; i < concurrent; i++ {
 		select {
-		case res := <-resChan:
-			r, err := res.r, res.err
+		case result := <-resChan:
+			r, err := result.r, result.err
 
 			if err != nil {
 				if firstErr == nil {
@@ -361,16 +425,16 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			}
 
 			if len(query.Question) == 1 && answersQuestion(r, query.Question[0]) {
-				return r, nil
+				return selectResponse(result)
 			}
 
 			// Keep the existing fallback order when no upstream returns a positive answer.
 			if r.Rcode == dns.RcodeSuccess || r.Rcode == dns.RcodeNameError {
-				if fallbackResp == nil {
-					fallbackResp = r
+				if fallbackResp.r == nil {
+					fallbackResp = result
 				}
-			} else if otherResp == nil {
-				otherResp = r
+			} else if otherResp.r == nil {
+				otherResp = result
 			}
 
 		case <-ctx.Done():
@@ -378,11 +442,11 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		}
 	}
 
-	if fallbackResp != nil {
-		return fallbackResp, nil
+	if fallbackResp.r != nil {
+		return selectResponse(fallbackResp)
 	}
-	if otherResp != nil {
-		return otherResp, nil
+	if otherResp.r != nil {
+		return selectResponse(otherResp)
 	}
 	if firstErr != nil {
 		return nil, firstErr

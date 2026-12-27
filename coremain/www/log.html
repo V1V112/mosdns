@@ -763,6 +763,18 @@
                             </div>
 
                             <!-- 动态子选项 -->
+                            <div class="form-field">
+                                <label><input type="checkbox" name="ecs_enabled" id="upstream-ecs-enabled"> 启用上游 ECS</label>
+                            </div>
+                            <div id="upstream-ecs-fields" hidden>
+                                <div class="form-field"><label><input type="checkbox" name="ecs_forward"> 转发客户端 ECS (Forward)</label></div>
+                                <div class="form-field"><label for="upstream-ecs-preset">预设 IP (Preset)</label><input id="upstream-ecs-preset" type="text" name="ecs_preset" placeholder="IPv4 / IPv6"></div>
+                                <div class="form-field"><label><input type="checkbox" name="ecs_send"> 发送客户端 IP (Send)</label></div>
+                                <div style="display: flex; gap: 1rem;">
+                                    <div class="form-field" style="flex: 1;"><label for="upstream-ecs-mask4">Mask4</label><input id="upstream-ecs-mask4" name="ecs_mask4" type="number" min="0" max="32" placeholder="24"></div>
+                                    <div class="form-field" style="flex: 1;"><label for="upstream-ecs-mask6">Mask6</label><input id="upstream-ecs-mask6" name="ecs_mask6" type="number" min="0" max="128" placeholder="48"></div>
+                                </div>
+                            </div>
                             <div class="form-field field-socks5" style="display:none;">
                                 <label for="upstream-socks5">Socks5 代理</label>
                                 <input type="text" id="upstream-socks5" name="socks5" placeholder="host:port">

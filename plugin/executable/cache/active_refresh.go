@@ -2242,6 +2242,11 @@ func (c *Cache) runActiveRefreshTask(work *activeRefreshWork) {
 		c.discardActiveTask(work.task, false)
 		return
 	}
+	if !c.cachedECSMatchesPolicy(work.task.key, current) || (!work.task.probeOnly && !c.replayMatchesKey(work.task.key, work.qCtx)) {
+		c.logger.Debug("active refresh ECS replay does not match cache key")
+		c.discardActiveTask(work.task, true)
+		return
+	}
 	if work.task.probeOnly {
 		c.runFallbackProbe(work, current)
 		c.discardActiveTask(work.task, true)
@@ -2287,7 +2292,7 @@ func (c *Cache) runActiveRefreshTask(work *activeRefreshWork) {
 		// not enter this cache. active_refresh.exclude_ip is different: commit
 		// the fresh response, then stop scheduling it.
 		if r != nil && !c.containsExcluded(r) {
-			if prepared, cacheable := c.prepareCacheEntry(work.qCtx, false); cacheable && c.commitPrepared(work.task.key, work.expected, work.epoch, prepared) {
+			if prepared, cacheable := c.prepareCacheEntryForKey(work.task.key, work.qCtx, false); cacheable && c.commitPrepared(work.task.key, work.expected, work.epoch, prepared) {
 				c.activeRefreshSuccessTotal.Inc()
 				c.activeEvent("success")
 				c.updateActiveRefreshAfterCommitReplay(work.task.key, work.expected, prepared.item, time.Now(), prepared.msg, true, work.activityEpoch, work.replay, nil, work.nextBase)
@@ -2507,6 +2512,7 @@ func (c *Cache) installActiveRefreshReplay(next sequence.ChainWalker, rejectDupl
 	if !c.activeRefreshEnabled() {
 		return nil
 	}
+	c.ensureECSNamespaceReady()
 	c.activeRestoreMu.Lock()
 	if c.lifecycleCtx.Err() != nil {
 		c.activeRestoreMu.Unlock()
@@ -2518,6 +2524,23 @@ func (c *Cache) installActiveRefreshReplay(next sequence.ChainWalker, rejectDupl
 	} else if rejectDuplicate {
 		c.activeRestoreMu.Unlock()
 		return fmt.Errorf("cache is referenced by more than one sequence while active refresh dump restoration is enabled")
+	}
+	// Cache and sequence plugins can be initialized before later forward
+	// plugins. Wait for the final ECS policy before restoring dump keys.
+	if c.manager != nil && !c.manager.PluginsLoaded() && len(c.activeRestore) > 0 {
+		if !c.activeRestoreReadyWait {
+			c.activeRestoreReadyWait = true
+			go func() {
+				select {
+				case <-c.lifecycleCtx.Done():
+					return
+				case <-c.manager.PluginsReady():
+					_ = c.installActiveRefreshReplay(next, false)
+				}
+			}()
+		}
+		c.activeRestoreMu.Unlock()
+		return nil
 	}
 	if len(c.activeRestore) == 0 || c.activeRestoreRunning {
 		c.activeRestoreMu.Unlock()
@@ -2588,6 +2611,9 @@ func (c *Cache) restoreActiveRefreshEntries(entries []decodedDumpEntry, next seq
 	candidates := make([]restoreCandidate, 0, len(entries))
 	missingPopularityState := 0
 	for _, entry := range entries {
+		if !c.currentForwardECSKey(entry.k) {
+			continue
+		}
 		if policyEnabled && !entry.popularityTracked {
 			if !entry.popularityStatePresent {
 				missingPopularityState++
@@ -2683,7 +2709,7 @@ func (c *Cache) restoreActiveRefreshEntries(entries []decodedDumpEntry, next seq
 		entry := candidate.entry
 		v := entry.item
 		qCtx, ok := queryContextFromKey(entry.k)
-		if !ok || c.activeDomainExcluded(qCtx.QQuestion().Name) {
+		if !ok || !c.replayMatchesKey(entry.k, qCtx) || c.activeDomainExcluded(qCtx.QQuestion().Name) {
 			continue
 		}
 		replay, err := qCtx.SnapshotForReplay()
@@ -2811,34 +2837,17 @@ func queryContextFromKey(k key) (*query_context.Context, bool) {
 	offset += 2
 	ecsData := data[offset : offset+ecsLength]
 
-	var ecs *dns.EDNS0_SUBNET
-	if len(ecsData) > 0 {
-		if len(ecsData) < 3 {
-			return nil, false
-		}
-		family := binary.BigEndian.Uint16(ecsData[:2])
-		sourceMask := ecsData[2]
-		addressBytes := ecsData[3:]
-		var address net.IP
-		switch family {
-		case 1:
-			if sourceMask > 32 || len(addressBytes) != (int(sourceMask)+7)/8 {
-				return nil, false
-			}
-			address = make(net.IP, net.IPv4len)
-		case 2:
-			if sourceMask > 128 || len(addressBytes) != (int(sourceMask)+7)/8 {
-				return nil, false
-			}
-			address = make(net.IP, net.IPv6len)
-		default:
-			return nil, false
-		}
-		copy(address, addressBytes)
-		ecs = &dns.EDNS0_SUBNET{
-			Code: dns.EDNS0SUBNET, Family: family, SourceNetmask: sourceMask, Address: address,
-		}
+	ecs, valid := decodeECSFragment(ecsData)
+	if !valid {
+		return nil, false
 	}
+	digest, clientECS, addr, valid := parseForwardECSKey(data[offset+ecsLength:])
+	if !valid {
+		return nil, false
+	}
+	if digest == nil {
+		clientECS = ecs
+	} // legacy dump format
 
 	q := new(dns.Msg)
 	q.MsgHdr.AuthenticatedData = flags&adBit != 0
@@ -2848,7 +2857,7 @@ func queryContextFromKey(k key) (*query_context.Context, bool) {
 	// Build the client OPT before NewContext takes ownership, then mirror the
 	// key-relevant state into the mutable query OPT. This preserves both QOpt
 	// and ClientOpt semantics for dump-restored refresh sequences.
-	if flags&doBit != 0 || ecs != nil {
+	if flags&doBit != 0 || clientECS != nil {
 		clientOpt := new(dns.OPT)
 		clientOpt.Hdr.Name = "."
 		clientOpt.Hdr.Rrtype = dns.TypeOPT
@@ -2856,12 +2865,13 @@ func queryContextFromKey(k key) (*query_context.Context, bool) {
 		if flags&doBit != 0 {
 			clientOpt.SetDo()
 		}
-		if ecs != nil {
-			clientOpt.Option = append(clientOpt.Option, ecs)
+		if clientECS != nil {
+			clientOpt.Option = append(clientOpt.Option, clientECS)
 		}
 		q.Extra = append(q.Extra, clientOpt)
 	}
 	qCtx := query_context.NewContext(q)
+	qCtx.ServerMeta.ClientAddr = addr
 	opt := qCtx.QOpt()
 	if flags&doBit != 0 {
 		opt.SetDo()

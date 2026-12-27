@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"go.uber.org/zap"
 )
 
@@ -49,7 +50,7 @@ func (g *GlobalOverrides) Prepare() {
 	g.lookupMap = make(map[string]*ReplacementRule)
 	if g.Replacements != nil {
 		for _, r := range g.Replacements {
-			if r.Original == "" { 
+			if r.Original == "" {
 				continue
 			}
 			g.lookupMap[r.Original] = r
@@ -78,8 +79,8 @@ func DiscoverAndCacheSettings(cfg *Config) {
 			return
 		}
 
-		mlog.L().Info("[Debug Discovery] Scanning config scope", 
-			zap.String("source", sourceFile), 
+		mlog.L().Info("[Debug Discovery] Scanning config scope",
+			zap.String("source", sourceFile),
 			zap.Int("plugins_count", len(c.Plugins)),
 			zap.Int("includes_count", len(c.Include)))
 
@@ -112,9 +113,9 @@ func DiscoverAndCacheSettings(cfg *Config) {
 			if len(c.baseDir) > 0 && !filepath.IsAbs(includePath) {
 				resolvedPath = filepath.Join(c.baseDir, includePath)
 			}
-			
+
 			mlog.L().Info("[Debug Discovery] Reading include file", zap.String("path", resolvedPath))
-			
+
 			subCfg, _, err := loadConfig(resolvedPath)
 			if err == nil {
 				discover(subCfg, resolvedPath)
@@ -125,8 +126,8 @@ func DiscoverAndCacheSettings(cfg *Config) {
 	}
 
 	discover(cfg, "root_config")
-	
-	mlog.L().Info("[Debug Discovery] <<< Discovery finished", 
+
+	mlog.L().Info("[Debug Discovery] <<< Discovery finished",
 		zap.Strings("all_aliapi_tags", discoveredAliAPITags),
 		zap.String("socks5", discoveredSocks5),
 		zap.String("ecs", discoveredECS))
@@ -224,4 +225,15 @@ func applyRecursive(tag string, data any, overrides *GlobalOverrides) any {
 // GetCount returns the integer count of replacements.
 func (r *ReplacementRule) GetCount() int64 {
 	return atomic.LoadInt64(&r.appliedCount)
+}
+
+// EffectiveUpstreamECS applies generic replacements to explicit UI overrides.
+// Inherited YAML values have already passed through ApplyOverrides.
+func (m *Mosdns) EffectiveUpstreamECS(tag string, u UpstreamOverrideConfig) *ecs.Args {
+	if u.ECS == nil || !u.ecsSpecified || m.globalOverrides == nil {
+		return u.ECS
+	}
+	config := *u.ECS
+	config.Preset = applyRecursive(tag, config.Preset, m.globalOverrides).(string)
+	return &config
 }

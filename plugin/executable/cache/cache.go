@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -24,6 +23,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
@@ -132,16 +132,18 @@ type item struct {
 	// admissionCapture is deliberately generation-local. Sharing this gate with
 	// activity would let an old snapshot owner block, or accidentally release,
 	// the owner for a newly published generation.
-	admissionCapture atomic.Bool
-	resp             []byte
-	storedTime       time.Time
-	expirationTime   time.Time
-	lazyDeadline     time.Time
-	domainSet        string
-	upstreamOpt      *dns.OPT
-	staleDeadline    time.Time
-	isStale          bool
-	isTransient      bool
+	admissionCapture       atomic.Bool
+	resp                   []byte
+	storedTime             time.Time
+	expirationTime         time.Time
+	lazyDeadline           time.Time
+	domainSet              string
+	upstreamOpt            *dns.OPT
+	sentECS                *cachedECS
+	addedECS, forwardedECS bool
+	staleDeadline          time.Time
+	isStale                bool
+	isTransient            bool
 }
 
 // activeActivity is the lock-free popularity and idle state shared across a
@@ -599,19 +601,21 @@ type decodedDumpEntry struct {
 }
 
 type Cache struct {
-	args         *Args
-	logger       *zap.Logger
-	backend      *cache.Cache[key, *item]
-	closeOnce    sync.Once
-	closeErr     error
-	closeNotify  chan struct{}
-	lifecycleCtx context.Context
-	cancel       context.CancelFunc
-	updatedKey   atomic.Uint64
-	refreshEpoch atomic.Uint64
-	generation   atomic.Uint64
-	flushMu      sync.RWMutex
-	commitLocks  [shardCount]sync.Mutex
+	args              *Args
+	manager           *coremain.Mosdns
+	logger            *zap.Logger
+	backend           *cache.Cache[key, *item]
+	closeOnce         sync.Once
+	closeErr          error
+	closeNotify       chan struct{}
+	lifecycleCtx      context.Context
+	cancel            context.CancelFunc
+	updatedKey        atomic.Uint64
+	refreshEpoch      atomic.Uint64
+	ecsNamespaceReady sync.Once
+	generation        atomic.Uint64
+	flushMu           sync.RWMutex
+	commitLocks       [shardCount]sync.Mutex
 
 	shards     [shardCount]*l1Shard
 	dumpMu     sync.Mutex
@@ -659,12 +663,13 @@ type Cache struct {
 	activeWorkerReady chan chan *activeRefreshWork
 	activeWorkers     sync.WaitGroup
 
-	activeRestoreMu       sync.Mutex
-	activeRestore         map[key]decodedDumpEntry
-	activeRestoreInFlight map[key]decodedDumpEntry
-	activeRestoreRunning  bool
-	activeReplayNext      sequence.ChainWalker
-	activeReplayBound     bool
+	activeRestoreMu        sync.Mutex
+	activeRestore          map[key]decodedDumpEntry
+	activeRestoreInFlight  map[key]decodedDumpEntry
+	activeRestoreRunning   bool
+	activeRestoreReadyWait bool
+	activeReplayNext       sequence.ChainWalker
+	activeReplayBound      bool
 }
 
 type Opts struct {
@@ -805,6 +810,10 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 		}
 	}
 
+	var manager *coremain.Mosdns
+	if opts.BQ != nil {
+		manager = opts.BQ.M()
+	}
 	lifecycleCtx, cancel := context.WithCancel(context.Background())
 	var p *Cache
 	backend := cache.NewWithRemovalCallback[key, *item](cache.Opts{Size: args.Size}, func(k key, old *item, cause cache.RemovalCause) {
@@ -822,6 +831,7 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 	lb := map[string]string{"tag": opts.MetricsTag}
 	p = &Cache{
 		args:                       args,
+		manager:                    manager,
 		logger:                     logger,
 		backend:                    backend,
 		closeNotify:                make(chan struct{}),
@@ -953,6 +963,17 @@ func NewCacheWithError(args *Args, opts Opts) (*Cache, error) {
 
 	if err := p.loadDump(); err != nil {
 		p.logger.Error("failed to load cache dump", zap.Error(err))
+	}
+	if p.manager != nil && !p.manager.PluginsLoaded() && p.backend.Len() != 0 {
+		p.dumpLoopWG.Add(1)
+		go func() {
+			defer p.dumpLoopWG.Done()
+			select {
+			case <-p.lifecycleCtx.Done():
+			case <-p.manager.PluginsReady():
+				p.ensureECSNamespaceReady()
+			}
+		}()
 	}
 	if p.activeRefreshExec != nil {
 		p.bindActiveRefreshReplay(sequence.ChainWalker{})
@@ -1223,13 +1244,21 @@ func (c *Cache) removeSupersededActiveMetaAfterForegroundCommit(k key, updated *
 
 func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequence.ChainWalker) error {
 	c.queryTotal.Inc()
+	var policy *coremain.ForwardECSPolicy
+	if c.manager != nil {
+		if !c.manager.PluginsLoaded() {
+			return next.ExecNext(ctx, qCtx)
+		}
+		c.ensureECSNamespaceReady()
+		policy = c.manager.ForwardECSPolicy()
+	}
 	activeRefresh := c.activeRefreshEnabled()
 	if activeRefresh {
 		c.bindActiveRefreshReplay(next)
 	}
 	q := qCtx.Q()
 
-	msgKeyBuf, bufPtr := getMsgKeyBytes(q, qCtx, c.args.EnableECS)
+	msgKeyBuf, bufPtr := getMsgKeyBytes(q, qCtx, c.args.EnableECS, policy)
 	if msgKeyBuf == nil {
 		return next.ExecNext(ctx, qCtx)
 	}
@@ -1261,6 +1290,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		if v1.upstreamOpt != nil {
 			qCtx.SetUpstreamOpt(v1.upstreamOpt)
 		}
+		restoreCachedECS(qCtx, v1.source)
 		if v1.domainSet != "" {
 			qCtx.StoreValue(query_context.KeyDomainSet, v1.domainSet)
 		}
@@ -1296,6 +1326,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		if cachedItem.upstreamOpt != nil {
 			qCtx.SetUpstreamOpt(cachedItem.upstreamOpt)
 		}
+		restoreCachedECS(qCtx, cachedItem)
 		if cachedItem.domainSet != "" {
 			qCtx.StoreValue(query_context.KeyDomainSet, cachedItem.domainSet)
 		}
@@ -1362,7 +1393,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		// replace it, and only commit a healthy foreground result if the cache is
 		// still absent or still contains the version this miss observed.
 		allowTransientFailure := cachedItem == nil
-		if prepared, ok := c.prepareCacheEntry(qCtx, allowTransientFailure); ok {
+		if prepared, ok := c.prepareCacheEntryForKey(kReal, qCtx, allowTransientFailure); ok {
 			if committed, displaced := c.commitPreparedForegroundWithDisplaced(kReal, cachedItem, observedEpoch, prepared); committed {
 				committedAt := time.Now()
 				ready := activityReady
@@ -1473,6 +1504,20 @@ func (c *Cache) runLazyUpdateTask(task *lazyTask) {
 	if current != task.expected {
 		return
 	}
+	if !c.cachedECSMatchesPolicy(task.k, current) || !c.replayMatchesKey(task.k, task.qCtx) {
+		return
+	}
+	var replay *query_context.ReplaySnapshot
+	if c.activeRefreshEnabled() {
+		// Capture before executing the continuation. If active metadata is
+		// displaced while the lazy refresh runs, its replacement must start
+		// from the request-side state, not a downstream-mutated query.
+		var err error
+		replay, err = task.qCtx.SnapshotForReplay()
+		if err != nil {
+			c.logger.Debug("failed to capture lazy refresh replay", zap.Error(err))
+		}
+	}
 	task.qCtx.RenewTrace()
 	task.qCtx.MarkCacheRefresh()
 	ctx, cancel := context.WithTimeout(c.lifecycleCtx, defaultLazyUpdateTimeout)
@@ -1489,11 +1534,11 @@ func (c *Cache) runLazyUpdateTask(task *lazyTask) {
 	if ctx.Err() != nil || task.qCtx.R() == nil || c.containsExcluded(task.qCtx.R()) {
 		return
 	}
-	prepared, ok := c.prepareCacheEntry(task.qCtx, false)
+	prepared, ok := c.prepareCacheEntryForKey(task.k, task.qCtx, false)
 	if !ok || !c.commitPrepared(task.k, task.expected, task.epoch, prepared) {
 		return
 	}
-	c.updateActiveRefreshAfterCommit(task.k, task.expected, prepared.item, time.Now(), prepared.msg, false, 0, task.qCtx, task.nextBase)
+	c.updateActiveRefreshAfterCommitReplay(task.k, task.expected, prepared.item, time.Now(), prepared.msg, false, 0, replay, nil, task.nextBase)
 }
 
 func (c *Cache) finishLazyUpdateTask(task *lazyTask) {
@@ -1544,11 +1589,13 @@ func (c *Cache) prepareStaleEntry(old *item, msg *dns.Msg, now time.Time) (*prep
 	}
 	msgExpirationTime := now.Add(staleTTL)
 	newItem := &item{
-		resp:                  packedMsg,
-		storedTime:            now,
-		expirationTime:        msgExpirationTime,
-		domainSet:             old.domainSet,
-		upstreamOpt:           copyOPT(old.upstreamOpt),
+		resp:           packedMsg,
+		storedTime:     now,
+		expirationTime: msgExpirationTime,
+		domainSet:      old.domainSet,
+		upstreamOpt:    copyOPT(old.upstreamOpt),
+		sentECS:        old.sentECS,
+		addedECS:       old.addedECS, forwardedECS: old.forwardedECS,
 		staleDeadline:         deadline,
 		isStale:               true,
 		staleSourceGeneration: old.generation,
@@ -2063,6 +2110,9 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 		if cacheExpirationTime.Before(now) || v.isStale || v.isTransient {
 			return nil
 		}
+		if (c.manager == nil || c.manager.PluginsLoaded()) && !c.cachedECSMatchesPolicy(k, v) {
+			return nil
+		}
 		entries = append(entries, &CachedEntry{
 			Key:                 []byte(k),
 			CacheExpirationTime: cacheExpirationTime.Unix(),
@@ -2070,6 +2120,8 @@ func (c *Cache) writeDumpInternal(w io.Writer, flushLocked bool) (int, error) {
 			MsgStoredTime:       v.storedTime.Unix(),
 			Msg:                 v.resp,
 			DomainSet:           v.domainSet,
+			AddedEcs:            v.addedECS, ForwardedEcs: v.forwardedECS,
+			SentEcs: v.sentECS.bytes(),
 		})
 		activities = append(activities, v.activityState())
 		return nil
@@ -2130,6 +2182,7 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 	if c.lifecycleCtx.Err() != nil {
 		return 0, context.Canceled
 	}
+	c.ensureECSNamespaceReady()
 	entries, err := c.decodeDump(r)
 	if err != nil {
 		return 0, err
@@ -2148,6 +2201,22 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 	if c.lifecycleCtx.Err() != nil {
 		c.flushMu.Unlock()
 		return 0, context.Canceled
+	}
+	// The policy may have become ready while a startup dump was decoded.
+	// Recheck before publishing so a concurrent namespace cleanup cannot be
+	// followed by a second insertion of obsolete entries.
+	if c.manager == nil || c.manager.PluginsLoaded() {
+		kept := entries[:0]
+		for _, entry := range entries {
+			if c.cachedECSMatchesPolicy(entry.k, entry.item) {
+				kept = append(kept, entry)
+			}
+		}
+		entries = kept
+		if len(entries) == 0 {
+			c.flushMu.Unlock()
+			return 0, nil
+		}
 	}
 	c.refreshEpoch.Add(1)
 	for _, entry := range entries {
@@ -2223,6 +2292,13 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 			if !now.Before(cacheExpTime) {
 				continue
 			}
+			k := key(string(entry.GetKey()))
+			if _, ok := questionFromKey(k); !ok {
+				return nil, fmt.Errorf("cache dump contains an invalid cache key")
+			}
+			if (c.manager == nil || c.manager.PluginsLoaded()) && !c.currentForwardECSKey(k) {
+				continue
+			}
 			msgExpTime := time.Unix(entry.GetMsgExpirationTime(), 0)
 			storedTime := time.Unix(entry.GetMsgStoredTime(), 0)
 			resp := append([]byte(nil), entry.GetMsg()...)
@@ -2234,6 +2310,10 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 			// them when importing an older or externally supplied v3 dump too, so
 			// they cannot be restored as healthy fallback candidates.
 			if restored.Rcode == dns.RcodeServerFailure {
+				continue
+			}
+			sentECS, validECS := decodeDumpECS(k, restored.IsEdns0(), entry)
+			if !validECS {
 				continue
 			}
 			i := &item{
@@ -2272,15 +2352,16 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 			}
 			i.activity.Store(activity)
 			i.upstreamOpt = copyCacheableUpstreamOPT(restored.IsEdns0())
+			i.sentECS = sentECS
+			i.addedECS, i.forwardedECS = entry.GetAddedEcs(), entry.GetForwardedEcs()
+			if (c.manager == nil || c.manager.PluginsLoaded()) && !c.cachedECSMatchesPolicy(k, i) {
+				continue
+			}
 			if c.args.LazyCacheTTL > 0 && restored.Rcode == dns.RcodeSuccess {
 				i.lazyDeadline = maxTime(i.expirationTime, storedTime.Add(time.Duration(c.args.LazyCacheTTL)*time.Second))
 			}
 			if c.args.ActiveRefresh.Enabled && c.args.ActiveRefresh.FallbackProbe.Enabled && c.args.ActiveRefresh.FallbackProbe.MaxStale > 0 && len(collectMsgIPs(restored)) > 0 {
 				i.staleDeadline = i.expirationTime.Add(time.Duration(c.args.ActiveRefresh.FallbackProbe.MaxStale) * time.Second)
-			}
-			k := key(string(entry.GetKey()))
-			if _, ok := questionFromKey(k); !ok {
-				return nil, fmt.Errorf("cache dump contains an invalid cache key")
 			}
 			popularityTracked := false
 			var popularity *restoredPopularityState
@@ -2312,73 +2393,11 @@ func (c *Cache) decodeDump(r io.Reader) ([]decodedDumpEntry, error) {
 // query contains an ECS option that cannot be represented safely; callers
 // should bypass caching instead of collapsing it into the non-ECS key.
 func getECSClient(qCtx *query_context.Context) (client []byte, valid bool) {
-	ecs, valid := singleECSOption(qCtx.QOpt())
-	if !valid || ecs == nil {
+	option, valid := ecs.SingleOption(qCtx.QOpt())
+	if !valid || option == nil {
 		return nil, valid
 	}
-	return canonicalECS(ecs, true)
-}
-
-// singleECSOption rejects duplicate ECS options and options that claim the
-// ECS code with a different concrete representation. The latter can be
-// constructed by plugins even though it cannot originate from normal wire
-// decoding.
-func singleECSOption(opt *dns.OPT) (*dns.EDNS0_SUBNET, bool) {
-	if opt == nil {
-		return nil, true
-	}
-	var found *dns.EDNS0_SUBNET
-	for _, option := range opt.Option {
-		if option == nil {
-			return nil, false
-		}
-		if ecs, ok := option.(*dns.EDNS0_SUBNET); ok {
-			if ecs == nil || found != nil {
-				return nil, false
-			}
-			found = ecs
-			continue
-		}
-		if option.Option() == dns.EDNS0SUBNET {
-			return nil, false
-		}
-	}
-	return found, true
-}
-
-func canonicalECS(ecs *dns.EDNS0_SUBNET, requireZeroScope bool) ([]byte, bool) {
-	if ecs == nil || (requireZeroScope && ecs.SourceScope != 0) {
-		return nil, false
-	}
-
-	var ip net.IP
-	maxBits := 0
-	switch ecs.Family {
-	case 1:
-		ip = ecs.Address.To4()
-		maxBits = net.IPv4len * 8
-	case 2:
-		// To16 also accepts an IPv4 address. Reject that representation for
-		// family 2, matching miekg/dns's wire encoder.
-		if ecs.Address.To4() != nil {
-			return nil, false
-		}
-		ip = ecs.Address.To16()
-		maxBits = net.IPv6len * 8
-	default:
-		return nil, false
-	}
-	if ip == nil || int(ecs.SourceNetmask) > maxBits || int(ecs.SourceScope) > maxBits {
-		return nil, false
-	}
-
-	bits := int(ecs.SourceNetmask)
-	masked := ip.Mask(net.CIDRMask(bits, maxBits))
-	byteLen := (bits + 7) / 8
-	client := make([]byte, 0, 3+byteLen)
-	client = append(client, byte(ecs.Family>>8), byte(ecs.Family), ecs.SourceNetmask)
-	client = append(client, masked[:byteLen]...)
-	return client, true
+	return ecs.Canonical(option, true)
 }
 
 func getClientIdentitySubnet(qCtx *query_context.Context) []byte {
@@ -2397,7 +2416,7 @@ func getClientIdentitySubnet(qCtx *query_context.Context) []byte {
 	return nil
 }
 
-func getMsgKeyBytes(q *dns.Msg, qCtx *query_context.Context, useECS bool) ([]byte, *[]byte) {
+func getMsgKeyBytes(q *dns.Msg, qCtx *query_context.Context, useECS bool, policies ...*coremain.ForwardECSPolicy) ([]byte, *[]byte) {
 	if q.Response || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 {
 		return nil, nil
 	}
@@ -2413,13 +2432,56 @@ func getMsgKeyBytes(q *dns.Msg, qCtx *query_context.Context, useECS bool) ([]byt
 	if !validECS {
 		return nil, nil
 	}
-	if len(ecs) == 0 && useECS {
-		ecs = getClientIdentitySubnet(qCtx)
-		if len(ecs) == 0 {
+	var policy *coremain.ForwardECSPolicy
+	if len(policies) != 0 {
+		policy = policies[0]
+	}
+	var clientECS, identity []byte
+	legacyEnableECS := policy == nil && useECS
+	if policy != nil {
+		if policy.Forward || useECS {
+			option, valid := ecsOptionFragment(qCtx.ClientOpt())
+			if !valid {
+				return nil, nil
+			}
+			clientECS = option
+		}
+		if policy.Send || useECS {
+			identity = getClientIdentitySubnet(qCtx)
+			if useECS && len(ecs) == 0 && len(identity) == 0 {
+				return nil, nil
+			}
+		}
+	} else if legacyEnableECS {
+		// Keep the actual query ECS and the original client inputs in separate
+		// fields. Reusing the base ECS field for a source-address fallback made
+		// (client address, no ECS) and (same address as an explicit full-length
+		// ECS) indistinguishable. The tagged suffix also lets a refreshed dump
+		// recreate the original query without turning a source address into ECS.
+		option, valid := ecsOptionFragment(qCtx.ClientOpt())
+		if !valid {
 			return nil, nil
 		}
+		clientECS = option
+		if len(ecs) == 0 {
+			identity = getClientIdentitySubnet(qCtx)
+			if len(identity) == 0 {
+				return nil, nil
+			}
+		}
 	}
+	// A full-length explicit ECS without enable_ecs can otherwise share bytes
+	// with the old enable_ecs source-address fallback. Give it a distinct,
+	// self-describing suffix so changing enable_ecs cannot cross-hit old dumps.
+	explicitFullECS := policy == nil && !useECS && isFullECSFragment(string(ecs))
 	totalLen := 1 + 2 + 2 + 1 + len(question.Name) + 2 + len(ecs)
+	if policy != nil {
+		totalLen += len(policy.Digest) + 2 + len(clientECS) + len(identity)
+	} else if legacyEnableECS {
+		totalLen += len(legacyEnableECSSuffix) + 2 + len(clientECS) + len(identity)
+	} else if explicitFullECS {
+		totalLen += len(explicitFullECSSuffix) + 2
+	}
 
 	bufPtr := keyBufferPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
@@ -2448,6 +2510,22 @@ func getMsgKeyBytes(q *dns.Msg, qCtx *query_context.Context, useECS bool) ([]byt
 	buf = append(buf, question.Name...)
 	buf = append(buf, byte(len(ecs)>>8), byte(len(ecs)))
 	buf = append(buf, ecs...)
+	if policy != nil {
+		buf = append(buf, policy.Digest[:]...)
+		buf = append(buf, byte(len(clientECS)))
+		buf = append(buf, clientECS...)
+		buf = append(buf, byte(len(identity)))
+		buf = append(buf, identity...)
+	} else if legacyEnableECS {
+		buf = append(buf, legacyEnableECSSuffix...)
+		buf = append(buf, byte(len(clientECS)))
+		buf = append(buf, clientECS...)
+		buf = append(buf, byte(len(identity)))
+		buf = append(buf, identity...)
+	} else if explicitFullECS {
+		buf = append(buf, explicitFullECSSuffix...)
+		buf = append(buf, 0, 0)
+	}
 
 	*bufPtr = buf
 	return buf, bufPtr
@@ -2619,7 +2697,10 @@ func questionFromKey(k key) (dns.Question, bool) {
 		return dns.Question{}, false
 	}
 	ecsLen := int(binary.BigEndian.Uint16(data[nameEnd : nameEnd+2]))
-	if ecsLen > 19 || len(data) != nameEnd+2+ecsLen {
+	if ecsLen > 19 || len(data) < nameEnd+2+ecsLen {
+		return dns.Question{}, false
+	}
+	if _, _, _, valid := parseForwardECSKey(data[nameEnd+2+ecsLen:]); !valid {
 		return dns.Question{}, false
 	}
 	return dns.Question{
@@ -2740,7 +2821,7 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 
 func (c *Cache) prepareCacheEntry(qCtx *query_context.Context, allowTransientFailure bool) (*preparedCacheEntry, bool) {
 	r := qCtx.R()
-	if r == nil || r.Truncated {
+	if r == nil || r.Truncated || qCtx.InvalidUpstreamECS() {
 		return nil, false
 	}
 	if matcher := c.excludeDomainMatcher; matcher != nil {
@@ -2763,7 +2844,18 @@ func (c *Cache) prepareCacheEntry(qCtx *query_context.Context, allowTransientFai
 
 	msgToCache := copyNoOpt(r)
 	dnsutils.ApplyMaximumTTL(msgToCache, uint32(msgTTL/time.Second))
-	upstreamOpt, validUpstreamOpt := validatedCacheableUpstreamOPT(qCtx.QOpt(), qCtx.UpstreamOpt())
+	effectiveOpt, forwardedECS := qCtx.ForwardECS()
+	queryOpt := qCtx.QOpt()
+	var sentECS *cachedECS
+	if effectiveOpt != nil {
+		queryOpt = effectiveOpt
+		prefix, valid := ecsOptionFragment(effectiveOpt)
+		if !valid || len(prefix) == 0 || (forwardedECS && !ecs.SameQuery(effectiveOpt, qCtx.ClientOpt())) {
+			return nil, false
+		}
+		sentECS = newCachedECS(prefix)
+	}
+	upstreamOpt, validUpstreamOpt := validatedCacheableUpstreamOPT(queryOpt, qCtx.UpstreamOpt())
 	if !validUpstreamOpt {
 		return nil, false
 	}
@@ -2782,7 +2874,9 @@ func (c *Cache) prepareCacheEntry(qCtx *query_context.Context, allowTransientFai
 		storedTime:     now,
 		expirationTime: now.Add(msgTTL),
 		upstreamOpt:    upstreamOpt,
-		isTransient:    r.Rcode == dns.RcodeServerFailure,
+		sentECS:        sentECS,
+		addedECS:       effectiveOpt != nil, forwardedECS: forwardedECS,
+		isTransient: r.Rcode == dns.RcodeServerFailure,
 	}
 	v.activity.Store(newActiveActivity(now))
 	if c.args.LazyCacheTTL > 0 && r.Rcode == dns.RcodeSuccess {
@@ -2953,10 +3047,7 @@ func (c *Cache) commitPreparedMatching(k key, epoch uint64, checkEpoch bool, mat
 }
 
 func copyOPT(opt *dns.OPT) *dns.OPT {
-	if opt == nil {
-		return nil
-	}
-	return dns.Copy(opt).(*dns.OPT)
+	return ecs.CopyOPT(opt)
 }
 
 func copyCacheableUpstreamOPT(opt *dns.OPT) *dns.OPT {
@@ -2982,22 +3073,9 @@ func copyCacheableUpstreamOPT(opt *dns.OPT) *dns.OPT {
 // source prefix length and address prefix to match the query, and forbids an
 // unsolicited response ECS option.
 func validatedCacheableUpstreamOPT(queryOpt, upstreamOpt *dns.OPT) (*dns.OPT, bool) {
-	responseECS, valid := singleECSOption(upstreamOpt)
-	if !valid {
-		return nil, false
-	}
-	if responseECS == nil {
-		return nil, true
-	}
-
-	queryECS, valid := singleECSOption(queryOpt)
-	if !valid || queryECS == nil {
-		return nil, false
-	}
-	queryPrefix, validQuery := canonicalECS(queryECS, true)
-	responsePrefix, validResponse := canonicalECS(responseECS, false)
-	if !validQuery || !validResponse || !bytes.Equal(queryPrefix, responsePrefix) {
-		return nil, false
+	response, valid := ecs.ValidatedResponse(queryOpt, upstreamOpt)
+	if !valid || response == nil {
+		return nil, valid
 	}
 	return copyCacheableUpstreamOPT(upstreamOpt), true
 }

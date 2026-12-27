@@ -155,3 +155,48 @@ MosDNS 本地工作目录填入自己的mosdns配置所在目录，比如/cus/mo
 - 发布侧无需再向固定 tag 上传资产；请使用版本化标签发布即可。
 - 
 
+
+
+## `forward` 上游独立 ECS 配置
+
+```yaml
+- tag: Overseas
+  type: forward
+  args:
+    concurrent: 2
+    upstreams:
+      - tag: Google_DOH
+        addr: https://v.recipes/dns-ecs
+        ecs:
+          forward: false
+          preset: "203.0.113.1"
+          send: false
+          mask4: 24
+          mask6: 48
+      - tag: Custom_DOH
+        addr: https://example.com/dns-query
+```
+
+- `ecs` 为可选项，省略时使用原有的请求路径。
+- `forward: true` 优先转发客户端携带的 ECS，`preset` 指定固定 IPv4/IPv6 地址，
+  `send: true` 在前两项均不可用时使用客户端源地址。如果查询报文已经包含 ECS
+  （例如此前经过 `ecs_handler`），沿用原有优先级并保留现有 ECS。
+- `mask4` 和 `mask6` 的范围分别为 0–32、0–128，省略或填 0 时分别默认 `/24`、`/48`。
+  掩码适用于 `preset` 和 `send`，转发客户端 ECS 时保留其原始源前缀。
+- Web UI 上游 DNS 编辑器将 ECS 对象保存到 `upstream_overrides.json`。
+  旧覆盖记录缺少 `ecs` 字段时继承匹配的 YAML 上游配置，显式填写 `"ecs": null` 可关闭该上游的 ECS。
+  `config_overrides.json` 的通用字符串替换规则支持 `preset`，原全局 ECS IP 设置仍适用于 `ecs <IP>` 语法。
+- L1/L2 缓存、过期刷新及主动刷新会自动识别独立 ECS 配置，并按需隔离客户端 ECS 前缀和完整源地址。
+  ECS 配置改变后，重启时会自动避开旧配置对应的缓存键。选中上游返回的 ECS 使用实际发送的查询进行校验，
+  转发客户端 ECS 时会将合法的响应 ECS 返回给客户端。无需额外设置 `enable_ecs`。
+- 与原有 `ecs_handler`、`ecs <IP>` 或 `forward_edns0opt 8` 混用时，独立 ECS 的缓存策略也会纳入这些处理器的配置。
+  缓存会保存实际发送的 ECS 前缀供刷新、dump 恢复及响应校验使用，即使上游没有返回 ECS。
+  旧 ECS 配置对应的不可达缓存条目会在配置加载完成后清理；未启用独立 ECS 的旧缓存格式仍可读取。
+- 仅使用原有 `enable_ecs` 时，新写入的缓存键也会区分查询 ECS、客户端原始 ECS 和完整源地址，
+  避免相同地址的普通查询与显式 ECS 共用条目。旧版纯 `enable_ecs` 的无后缀键无法安全判定含义，
+  升级后不会用于命中或主动刷新，对应条目会在首次访问时正常重新缓存；未启用 `enable_ecs` 时，
+  普通查询和不完整前缀 ECS 的安全旧无后缀键仍可继续使用。
+- 仅使用原有 `enable_ecs` 时，旧 `ecs_handler`/`forward_edns0opt` 转发的客户端 ECS
+  经过回显校验后，会把来源信息一并写入缓存，保证首次回源、L1/L2 命中及 dump 恢复后的响应 ECS 一致。
+- 启用独立 ECS 后，UDP 问题级 userspace/kernel 快速缓存将被跳过，L1/L2 缓存继续工作。
+  部署时如有外部 eBPF 程序，需关闭其问题级 DNS 缓存并清理原有 pinned map 条目。

@@ -66,7 +66,14 @@ func (ctx *Context) SnapshotForReplay() (*ReplaySnapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pack replay client OPT: %w", err)
 	}
-	respOpt, err := packReplayOPT(ctx.respOpt)
+	responseOPT := ctx.respOpt
+	if ctx.echoedForwardECS {
+		// The previous upstream's ECS echo belongs to its response. A
+		// replay reselects the upstream and must build its own echo.
+		responseOPT = copyOpt(responseOPT)
+		removeECSOption(responseOPT)
+	}
+	respOpt, err := packReplayOPT(responseOPT)
 	if err != nil {
 		return nil, fmt.Errorf("pack replay response OPT: %w", err)
 	}

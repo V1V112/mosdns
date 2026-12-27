@@ -270,6 +270,24 @@ func TestSetUpstreamOptCopiesAndClears(t *testing.T) {
 	}
 }
 
+func TestCopyQueryECSAddressIsIndependent(t *testing.T) {
+	q := NewContext(new(dns.Msg).SetQuestion("ecs-copy.example.", dns.TypeA))
+	subnet := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: []byte{192, 0, 2, 1}}
+	q.QOpt().Option = append(q.QOpt().Option, subnet)
+	lazy, branch := q.CopyWithoutResponse(), q.Copy()
+	subnet.Address[0] = 203
+	for _, copied := range []*Context{lazy, branch} {
+		option := copied.QOpt().Option[0].(*dns.EDNS0_SUBNET)
+		if option.Address[0] != 192 {
+			t.Fatal("copied query shares ECS address with caller")
+		}
+		option.Address[1] = 51
+		if subnet.Address[1] != 0 {
+			t.Fatal("copied query ECS contaminated original query")
+		}
+	}
+}
+
 func TestCacheRefreshMarker(t *testing.T) {
 	q := new(dns.Msg)
 	q.SetQuestion("example.org.", dns.TypeA)

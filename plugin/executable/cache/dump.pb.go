@@ -32,6 +32,9 @@ type CachedEntry struct {
 	LastRealAccessTime          int64                  `protobuf:"varint,7,opt,name=last_real_access_time,json=lastRealAccessTime,proto3" json:"last_real_access_time,omitempty"`
 	ConsecutiveRefreshSuccesses uint32                 `protobuf:"varint,8,opt,name=consecutive_refresh_successes,json=consecutiveRefreshSuccesses,proto3" json:"consecutive_refresh_successes,omitempty"`
 	ActiveRefreshState          *ActiveRefreshState    `protobuf:"bytes,9,opt,name=active_refresh_state,json=activeRefreshState,proto3" json:"active_refresh_state,omitempty"`
+	AddedEcs                    bool                   `protobuf:"varint,10,opt,name=added_ecs,json=addedEcs,proto3" json:"added_ecs,omitempty"`
+	ForwardedEcs                bool                   `protobuf:"varint,11,opt,name=forwarded_ecs,json=forwardedEcs,proto3" json:"forwarded_ecs,omitempty"`
+	SentEcs                     []byte                 `protobuf:"bytes,12,opt,name=sent_ecs,json=sentEcs,proto3" json:"sent_ecs,omitempty"`
 	unknownFields               protoimpl.UnknownFields
 	sizeCache                   protoimpl.SizeCache
 }
@@ -129,6 +132,29 @@ func (x *CachedEntry) GetActiveRefreshState() *ActiveRefreshState {
 	return nil
 }
 
+func (x *CachedEntry) GetAddedEcs() bool {
+	if x != nil {
+		return x.AddedEcs
+	}
+	return false
+}
+
+func (x *CachedEntry) GetForwardedEcs() bool {
+	if x != nil {
+		return x.ForwardedEcs
+	}
+	return false
+}
+
+func (x *CachedEntry) GetSentEcs() []byte {
+	if x != nil {
+		return x.SentEcs
+	}
+	return nil
+}
+
+// ActiveRefreshState is optional so a reader can distinguish a current dump
+// from an older v3 dump that did not persist popularity admission state.
 type ActiveRefreshState struct {
 	state                    protoimpl.MessageState `protogen:"open.v1"`
 	Version                  uint32                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
@@ -269,28 +295,32 @@ var File_plugin_executable_cache_dump_proto protoreflect.FileDescriptor
 
 const file_plugin_executable_cache_dump_proto_rawDesc = "" +
 	"\n" +
-	"\"plugin/executable/cache/dump.proto\x12\x05cache\"\x8f\x02\n" +
-	"\vCachedEntry\x12\v\n" +
-	"\x03key\x18\x01 \x01(\f\x12\v\n" +
-	"\x03msg\x18\x02 \x01(\f\x12\x1d\n" +
-	"\x15cache_expiration_time\x18\x03 \x01(\x03\x12\x1b\n" +
-	"\x13msg_expiration_time\x18\x04 \x01(\x03\x12\x17\n" +
-	"\x0fmsg_stored_time\x18\x05 \x01(\x03\x12\x12\n" +
+	"\"plugin/executable/cache/dump.proto\x12\x05cache\"\xfd\x03\n" +
+	"\vCachedEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
+	"\x03msg\x18\x02 \x01(\fR\x03msg\x122\n" +
+	"\x15cache_expiration_time\x18\x03 \x01(\x03R\x13cacheExpirationTime\x12.\n" +
+	"\x13msg_expiration_time\x18\x04 \x01(\x03R\x11msgExpirationTime\x12&\n" +
+	"\x0fmsg_stored_time\x18\x05 \x01(\x03R\rmsgStoredTime\x12\x1d\n" +
 	"\n" +
-	"domain_set\x18\x06 \x01(\t\x12\x1d\n" +
-	"\x15last_real_access_time\x18\a \x01(\x03\x12%\n" +
-	"\x1dconsecutive_refresh_successes\x18\b \x01(\r\x127\n" +
-	"\x14active_refresh_state\x18\t \x01(\v2\x19.cache.ActiveRefreshState\"\xb7\x01\n" +
-	"\x12ActiveRefreshState\x12\x0f\n" +
-	"\aversion\x18\x01 \x01(\r\x12\x0f\n" +
-	"\atracked\x18\x02 \x01(\b\x12\x19\n" +
-	"\x11real_access_count\x18\x03 \x01(\x04\x12#\n" +
-	"\x1badmission_window_start_unix\x18\x04 \x01(\x03\x12\x16\n" +
-	"\x0eadmission_hits\x18\x05 \x01(\r\x12\f\n" +
-	"\x04heat\x18\x06 \x01(\x01\x12\x19\n" +
-	"\x11heat_at_unix_nano\x18\a \x01(\x03\"5\n" +
-	"\x0eCacheDumpBlock\x12#\n" +
-	"\aentries\x18\x01 \x03(\v2\x12.cache.CachedEntryB\x19Z\x17plugin/executable/cacheb\x06proto3"
+	"domain_set\x18\x06 \x01(\tR\tdomainSet\x121\n" +
+	"\x15last_real_access_time\x18\a \x01(\x03R\x12lastRealAccessTime\x12B\n" +
+	"\x1dconsecutive_refresh_successes\x18\b \x01(\rR\x1bconsecutiveRefreshSuccesses\x12K\n" +
+	"\x14active_refresh_state\x18\t \x01(\v2\x19.cache.ActiveRefreshStateR\x12activeRefreshState\x12\x1b\n" +
+	"\tadded_ecs\x18\n" +
+	" \x01(\bR\baddedEcs\x12#\n" +
+	"\rforwarded_ecs\x18\v \x01(\bR\fforwardedEcs\x12\x19\n" +
+	"\bsent_ecs\x18\f \x01(\fR\asentEcs\"\x99\x02\n" +
+	"\x12ActiveRefreshState\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\rR\aversion\x12\x18\n" +
+	"\atracked\x18\x02 \x01(\bR\atracked\x12*\n" +
+	"\x11real_access_count\x18\x03 \x01(\x04R\x0frealAccessCount\x12=\n" +
+	"\x1badmission_window_start_unix\x18\x04 \x01(\x03R\x18admissionWindowStartUnix\x12%\n" +
+	"\x0eadmission_hits\x18\x05 \x01(\rR\radmissionHits\x12\x12\n" +
+	"\x04heat\x18\x06 \x01(\x01R\x04heat\x12)\n" +
+	"\x11heat_at_unix_nano\x18\a \x01(\x03R\x0eheatAtUnixNano\">\n" +
+	"\x0eCacheDumpBlock\x12,\n" +
+	"\aentries\x18\x01 \x03(\v2\x12.cache.CachedEntryR\aentriesB\x19Z\x17plugin/executable/cacheb\x06proto3"
 
 var (
 	file_plugin_executable_cache_dump_proto_rawDescOnce sync.Once

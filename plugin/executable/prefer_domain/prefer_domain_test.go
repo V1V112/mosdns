@@ -271,6 +271,31 @@ func TestExecReplacesExistingAddressResponses(t *testing.T) {
 	}
 }
 
+func TestExecPreservesForwardECSMetadata(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := newTestPreferDomain(ctx, netip.MustParseAddr("192.0.2.80"), sequence.ExecutableFunc(func(context.Context, *query_context.Context) error {
+		return errors.New("unexpected preferred-domain request")
+	}))
+	cachePreferred(t, p, &p.rules[0], dns.TypeA, "203.0.113.80", 300)
+	q := new(dns.Msg).SetQuestion("original.example.", dns.TypeA).SetEdns0(1232, false)
+	q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: []byte{198, 51, 100, 0}})
+	qc := query_context.NewContext(q)
+	sent := dns.Copy(qc.ClientOpt()).(*dns.OPT)
+	r := new(dns.Msg).SetReply(qc.Q())
+	r.Answer = []dns.RR{newA(qc.QQuestion().Name, "192.0.2.80", 120)}
+	r.Extra = append(r.Extra, dns.Copy(sent))
+	qc.SetResponse(r)
+	qc.SetForwardECS(sent, true)
+	if err := p.Exec(context.Background(), qc); err != nil {
+		t.Fatal(err)
+	}
+	actual, forwarded := qc.ForwardECS()
+	if actual == nil || !forwarded || qc.InvalidUpstreamECS() || len(qc.RespOpt().Option) != 1 || rrAddress(qc.R().Answer[0]) != "203.0.113.80" {
+		t.Fatal("response replacement lost the selected upstream ECS metadata")
+	}
+}
+
 func TestExecReplacesAddressAfterCNAMEChain(t *testing.T) {
 	pluginCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 )
@@ -29,14 +30,16 @@ type UpstreamOverrideConfig struct {
 	UpstreamQueryTimeout int    `json:"upstream_query_timeout,omitempty"`
 
 	// DNS (DoT/DoH/TCP/UDP) 专用
-	EnablePipeline     bool   `json:"enable_pipeline,omitempty"`
-	EnableHTTP3        bool   `json:"enable_http3,omitempty"`
-	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"`
-	Socks5             string `json:"socks5,omitempty"`
-	SoMark             int    `json:"so_mark,omitempty"`
-	BindToDevice       string `json:"bind_to_device,omitempty"`
-	Bootstrap          string `json:"bootstrap,omitempty"`
-	BootstrapVer       int    `json:"bootstrap_version,omitempty"`
+	EnablePipeline     bool      `json:"enable_pipeline,omitempty"`
+	EnableHTTP3        bool      `json:"enable_http3,omitempty"`
+	InsecureSkipVerify bool      `json:"insecure_skip_verify,omitempty"`
+	Socks5             string    `json:"socks5,omitempty"`
+	SoMark             int       `json:"so_mark,omitempty"`
+	BindToDevice       string    `json:"bind_to_device,omitempty"`
+	Bootstrap          string    `json:"bootstrap,omitempty"`
+	BootstrapVer       int       `json:"bootstrap_version,omitempty"`
+	ECS                *ecs.Args `json:"ecs"`
+	ecsSpecified       bool
 
 	// AliAPI 专用
 	AccountID       string `json:"account_id,omitempty"`
@@ -45,6 +48,72 @@ type UpstreamOverrideConfig struct {
 	ServerAddr      string `json:"server_addr,omitempty"`
 	EcsClientIP     string `json:"ecs_client_ip,omitempty"`
 	EcsClientMask   uint8  `json:"ecs_client_mask,omitempty"`
+}
+
+// UnmarshalJSON distinguishes an old override missing ecs from an explicit null.
+func (u *UpstreamOverrideConfig) UnmarshalJSON(data []byte) error {
+	type config UpstreamOverrideConfig
+	var wire struct {
+		config
+		ECS json.RawMessage `json:"ecs"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*u = UpstreamOverrideConfig(wire.config)
+	u.ecsSpecified = wire.ECS != nil
+	if u.ecsSpecified {
+		return json.Unmarshal(wire.ECS, &u.ECS)
+	}
+	return nil
+}
+
+// MarshalJSON preserves the distinction between an old missing field and a
+// user's explicit request to disable ECS.
+func (u UpstreamOverrideConfig) MarshalJSON() ([]byte, error) {
+	type config UpstreamOverrideConfig
+	var raw json.RawMessage
+	if u.ECS != nil || u.ecsSpecified {
+		raw, _ = json.Marshal(u.ECS)
+	}
+	return json.Marshal(struct {
+		config
+		ECS json.RawMessage `json:"ecs,omitempty"`
+	}{config(u), raw})
+}
+
+// inheritUpstreamECS migrates old UI overrides without changing their other fields.
+func inheritUpstreamECS(entries, defaults []UpstreamOverrideConfig) []UpstreamOverrideConfig {
+	result := append([]UpstreamOverrideConfig(nil), entries...)
+	for i := range result {
+		u := &result[i]
+		if u.ecsSpecified || u.ECS != nil || u.Protocol == "aliapi" {
+			continue
+		}
+		var match, addressMatch *UpstreamOverrideConfig
+		ambiguousAddress := false
+		for j := range defaults {
+			def := &defaults[j]
+			if u.Tag != "" && u.Tag == def.Tag {
+				match = def
+				break
+			}
+			if u.Addr != "" && u.Addr == def.Addr {
+				ambiguousAddress = ambiguousAddress || addressMatch != nil
+				addressMatch = def
+			}
+		}
+		// Old YAML upstreams can be untagged and acquire a tag when edited
+		// in the UI. Match a unique address in that case.
+		if match == nil && !ambiguousAddress {
+			match = addressMatch
+		}
+		if match != nil {
+			u.ECS = match.ECS
+			u.ecsSpecified = match.ecsSpecified
+		}
+	}
+	return result
 }
 
 // GlobalUpstreamOverrides 映射关系: 插件Tag -> 上游配置列表
@@ -100,13 +169,16 @@ func GetUpstreamOverrides(pluginTag string) []UpstreamOverrideConfig {
 	if !ok || len(entries) == 0 {
 		return nil
 	}
-	return entries
+	return inheritUpstreamECS(entries, upstreamDefaults[pluginTag])
 }
 
 // loadUpstreamOverrides 内部加载函数
 func loadUpstreamOverrides() error {
 	upstreamOverridesLock.Lock()
 	defer upstreamOverridesLock.Unlock()
+	if upstreamOverrides != nil {
+		return nil
+	}
 
 	dir := MainConfigBaseDir
 	if dir == "" {
@@ -115,9 +187,9 @@ func loadUpstreamOverrides() error {
 	// 获取绝对路径用于 Debug
 	absDir, _ := filepath.Abs(dir)
 	path := filepath.Join(dir, upstreamOverridesFilename)
-	
-	mlog.L().Info("[Debug UpstreamAPI] Loading overrides", 
-		zap.String("MainConfigBaseDir", dir), 
+
+	mlog.L().Info("[Debug UpstreamAPI] Loading overrides",
+		zap.String("MainConfigBaseDir", dir),
 		zap.String("AbsoluteDir", absDir),
 		zap.String("File", path))
 
@@ -137,14 +209,14 @@ func loadUpstreamOverrides() error {
 		mlog.L().Error("[Debug UpstreamAPI] JSON parse error", zap.Error(err))
 		return err
 	}
-	
+
 	// Count items for debug
 	count := 0
 	for _, v := range cfg {
 		count += len(v)
 	}
 	mlog.L().Info("[Debug UpstreamAPI] Loaded success", zap.Int("groups", len(cfg)), zap.Int("total_items", count))
-	
+
 	upstreamOverrides = cfg
 	return nil
 }
@@ -155,7 +227,7 @@ func saveUpstreamOverrides() error {
 	if dir == "" {
 		dir = "."
 	}
-	
+
 	// 确保配置目录存在
 	if dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -167,14 +239,19 @@ func saveUpstreamOverrides() error {
 	path := filepath.Join(dir, upstreamOverridesFilename)
 	absPath, _ := filepath.Abs(path)
 
+	for tag, entries := range upstreamOverrides {
+		if defaults, ok := upstreamDefaults[tag]; ok {
+			upstreamOverrides[tag] = inheritUpstreamECS(entries, defaults)
+		}
+	}
 	data, err := json.MarshalIndent(upstreamOverrides, "", "  ")
 	if err != nil {
 		mlog.L().Error("[Debug UpstreamAPI] JSON marshal failed", zap.Error(err))
 		return err
 	}
-	
-	mlog.L().Info("[Debug UpstreamAPI] Writing to file", 
-		zap.String("path", path), 
+
+	mlog.L().Info("[Debug UpstreamAPI] Writing to file",
+		zap.String("path", path),
 		zap.String("abs_path", absPath),
 		zap.Int("bytes", len(data)))
 
@@ -204,18 +281,20 @@ func handleGetAliAPITags(w http.ResponseWriter, r *http.Request) {
 
 // handleGetUpstreamConfig 获取当前所有配置
 func handleGetUpstreamConfig(w http.ResponseWriter, r *http.Request) {
-	if upstreamOverrides == nil {
-		_ = loadUpstreamOverrides()
-	}
 	upstreamOverridesLock.RLock()
+	if upstreamOverrides == nil {
+		upstreamOverridesLock.RUnlock()
+		_ = loadUpstreamOverrides()
+		upstreamOverridesLock.RLock()
+	}
 	defer upstreamOverridesLock.RUnlock()
-	
+
 	safeData := make(GlobalUpstreamOverrides, len(upstreamDefaults)+len(upstreamOverrides))
 	for tag, entries := range upstreamDefaults {
 		safeData[tag] = entries
 	}
 	for tag, entries := range upstreamOverrides {
-		safeData[tag] = entries
+		safeData[tag] = inheritUpstreamECS(entries, upstreamDefaults[tag])
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(safeData)
@@ -237,8 +316,8 @@ func handleSetUpstreamConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// DEBUG: 打印接收到的数据
-	mlog.L().Info("[Debug UpstreamAPI] Payload decoded", 
-		zap.String("plugin_tag", payload.PluginTag), 
+	mlog.L().Info("[Debug UpstreamAPI] Payload decoded",
+		zap.String("plugin_tag", payload.PluginTag),
 		zap.Int("items_count", len(payload.Upstreams)))
 
 	if payload.PluginTag == "" {
@@ -253,6 +332,12 @@ func handleSetUpstreamConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if u.ECS != nil {
+			if _, err := ecs.NewHandler(*u.ECS); err != nil {
+				http.Error(w, fmt.Sprintf("Item #%d: invalid ECS: %v", i+1, err), http.StatusBadRequest)
+				return
+			}
+		}
 		if !u.Enabled {
 			continue
 		}
@@ -272,17 +357,24 @@ func handleSetUpstreamConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Load before taking the write lock (loadUpstreamOverrides locks itself).
+	upstreamOverridesLock.RLock()
+	needsLoad := upstreamOverrides == nil
+	upstreamOverridesLock.RUnlock()
+	if needsLoad {
+		_ = loadUpstreamOverrides()
+	}
 	upstreamOverridesLock.Lock()
 	defer upstreamOverridesLock.Unlock()
 
 	if upstreamOverrides == nil {
-		_ = loadUpstreamOverrides()
-		if upstreamOverrides == nil {
-			upstreamOverrides = make(GlobalUpstreamOverrides)
-		}
+		upstreamOverrides = make(GlobalUpstreamOverrides)
 	}
 
-	upstreamOverrides[payload.PluginTag] = payload.Upstreams
+	defaults := upstreamDefaults[payload.PluginTag]
+	previous := inheritUpstreamECS(upstreamOverrides[payload.PluginTag], defaults)
+	entries := inheritUpstreamECS(payload.Upstreams, previous)
+	upstreamOverrides[payload.PluginTag] = inheritUpstreamECS(entries, defaults)
 
 	if err := saveUpstreamOverrides(); err != nil {
 		mlog.L().Error("[Debug UpstreamAPI] Save failed", zap.Error(err))

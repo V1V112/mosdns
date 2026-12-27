@@ -389,8 +389,16 @@ func (p *PreferDomain) Exec(ctx context.Context, qCtx *query_context.Context) er
 	}
 
 	upstreamOpt := qCtx.UpstreamOpt()
+	forwardOpt, forwardedECS := qCtx.ForwardECS()
+	invalidECS := qCtx.InvalidUpstreamECS()
 	qCtx.SetResponse(replacedResp)
 	qCtx.SetUpstreamOpt(upstreamOpt)
+	if forwardOpt != nil {
+		qCtx.SetForwardECS(forwardOpt, forwardedECS)
+	}
+	if invalidECS {
+		qCtx.MarkInvalidUpstreamECS()
+	}
 	p.logger.Debug("response replaced by preferred domain",
 		zap.String("qname", strings.TrimSuffix(q.Question[0].Name, ".")),
 		zap.Uint16("qtype", qType),

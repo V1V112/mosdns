@@ -184,12 +184,13 @@ func applyFastAccelSelection(regs []*fastAccelRegistration) (selected int, entri
 	for _, r := range regs {
 		on := !r.closed.Load() && (r.explicit || (!anyExplicit && r.port == 53))
 		r.enabled.Store(on)
-		r.fc.setKernelActive(on)
+		kernelActive := on && (r.manager == nil || r.manager.ForwardECSPolicy() == nil)
+		r.fc.setKernelActive(kernelActive)
 		if !on {
 			continue
 		}
 		selected++
-		if r.fc != nil && r.fc.kernelEnabled {
+		if kernelActive && r.fc != nil && r.fc.kernelEnabled {
 			selectedKernel++
 		}
 		entrySet[r.entry] = struct{}{}
@@ -245,6 +246,7 @@ func (r *fastAccelRegistration) active() bool {
 }
 
 type fastHandler struct {
+	manager           *coremain.Mosdns
 	next              server.Handler
 	fc                *fastCache
 	sw                SwitchPlugin
@@ -259,6 +261,9 @@ func (h *fastHandler) Handle(ctx context.Context, q *dns.Msg, meta server.QueryM
 	meta.ClientAddr = meta.ClientAddr.Unmap()
 	payload := h.next.Handle(ctx, q, meta, pack)
 	cacheActive := h.explicitUserspace || h.fastAccel == nil || h.fastAccel.active()
+	if h.manager != nil && (!h.manager.PluginsLoaded() || h.manager.ForwardECSPolicy() != nil) {
+		cacheActive = false
+	}
 
 	if (meta.PreFastFlags & asyncRefreshMark) != 0 {
 		if cacheActive && payload != nil && q.Opcode == dns.OpcodeQuery && len(q.Question) > 0 {
@@ -465,6 +470,12 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 		mode.kernel = false
 	}
 
+	// Keep the early policy stage even if the question-only cache is disabled.
+	policyUserspace, policyLegacy := mode.userspace && !mode.legacy, mode.legacy
+	if bp.M().ForwardECSPolicy() != nil && (mode.kernel || mode.userspace || mode.legacy) {
+		bp.L().Info("UDP fast cache disabled for per-upstream ECS")
+		mode = resolvedFastCacheMode{}
+	}
 	var sw15 SwitchPlugin
 	if p := bp.M().GetPlugin("switch15"); p != nil {
 		sw15, _ = p.(SwitchPlugin)
@@ -501,6 +512,7 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 
 	if s.fastCache != nil {
 		wrappedFastHandler = &fastHandler{
+			manager:           bp.M(),
 			next:              dh,
 			fc:                s.fastCache,
 			sw:                sw15,
@@ -515,13 +527,13 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 	// Keep the policy pre-fast stage independent from cache storage. switch15
 	// users retain their early marks/reject behavior even in off/kernel mode.
 	var fastBypass func(int, []byte, netip.AddrPort) (int, int, uint64, string, uint32)
-	if s.fastAccel != nil || (mode.userspace && !mode.legacy) {
+	if s.fastAccel != nil || policyUserspace {
 		fastBypass = buildFastBypass(
 			bp,
 			s.fastCache,
 			c.(*net.UDPConn),
-			mode.userspace && !mode.legacy,
-			mode.legacy,
+			policyUserspace,
+			policyLegacy,
 			s.fastAccel,
 		)
 	}
@@ -535,7 +547,7 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 				return
 			case <-bp.M().PluginsReady():
 			}
-			if s.fastAccel == nil || !s.fastAccel.active() {
+			if bp.M().ForwardECSPolicy() != nil || s.fastAccel == nil || !s.fastAccel.active() {
 				return
 			}
 			runFastRefreshRuntime(runtimeCtx, wrappedFastHandler, s.fastCache, bp.L())
@@ -657,6 +669,7 @@ func buildFastBypass(
 	dependenciesResolved := false
 
 	return func(reqLen int, buf []byte, remoteAddr netip.AddrPort) (int, int, uint64, string, uint32) {
+		cacheAllowed := bp.M().PluginsLoaded() && bp.M().ForwardECSPolicy() == nil
 		// An explicit userspace cache is private to this server. Other fast-path
 		// work must wait for and respect the cross-server landing decision.
 		if !explicitUserspace && fastAccel != nil && !fastAccel.active() {
@@ -685,18 +698,18 @@ func buildFastBypass(
 		}
 
 		switchActive := sw15 != nil && (query_context.GlobalSwitchMask.Load()&(1<<46)) != 0
-		lookupUserspace := explicitUserspace
+		lookupUserspace := explicitUserspace && cacheAllowed
 		if legacy {
 			if !switchActive {
 				return server.FastActionContinue, 0, 0, "", 0
 			}
-			if fc != nil && !fc.userspaceEnabled() {
+			if cacheAllowed && fc != nil && !fc.userspaceEnabled() {
 				// The legacy table is about 32 MiB at its historical size. Ask the
 				// cache maintenance goroutine to allocate it so the UDP read loop
 				// never pauses for a large allocation.
 				fc.requestUserspaceEnable()
 			}
-			lookupUserspace = fc != nil && fc.userspaceEnabled()
+			lookupUserspace = cacheAllowed && fc != nil && fc.userspaceEnabled()
 		} else if !lookupUserspace && !switchActive {
 			return server.FastActionContinue, 0, 0, "", 0
 		}

@@ -47,8 +47,8 @@ const (
 	// RemovalCauseReplaced means Store or StoreIf overwrote an unexpired or
 	// expired stored value with a new value.
 	RemovalCauseReplaced RemovalCause = iota + 1
-	// RemovalCauseExpired means Get, StoreIf, or the background cleaner removed
-	// an expired value.
+	// RemovalCauseExpired means Get, StoreIf, the background cleaner or
+	// ExpireWhere removed a value that is no longer logically valid.
 	RemovalCauseExpired
 	// RemovalCauseCapacity means an entry was evicted to make room in the
 	// capacity-limited cache.
@@ -122,8 +122,8 @@ func NewWithRemovalCallback[K Key, V Value](opts Opts, onRemoval RemovalCallback
 			case concurrent_map.RemovalCauseReplaced:
 				cacheCause = RemovalCauseReplaced
 			case concurrent_map.RemovalCauseDeleted:
-				// Cache only deletes map entries when it has observed them as
-				// expired, either on access, in StoreIf, or during GC.
+				// Cache deletes entries that have expired or have been explicitly
+				// invalidated by ExpireWhere.
 				cacheCause = RemovalCauseExpired
 			case concurrent_map.RemovalCauseCapacity:
 				cacheCause = RemovalCauseCapacity
@@ -272,6 +272,14 @@ func (c *Cache[K, V]) gc(now time.Time) {
 // Len returns the current size of this cache.
 func (c *Cache[K, V]) Len() int {
 	return c.m.Len()
+}
+
+// ExpireWhere removes entries whose predicate declares them logically expired.
+// The predicate must not call back into this Cache.
+func (c *Cache[K, V]) ExpireWhere(match func(K, V) bool) {
+	_ = c.m.RangeDo(func(k K, v *elem[V]) (*elem[V], bool, bool, error) {
+		return nil, false, match(k, v.v), nil
+	})
 }
 
 // Flush removes all stored entries observed during its shard-by-shard pass and

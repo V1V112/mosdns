@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -56,9 +57,13 @@ type Context struct {
 	query      *dns.Msg // always has one question.
 	clientOpt  *dns.OPT // may be nil
 
-	resp        *dns.Msg
-	respOpt     *dns.OPT // nil if clientOpt == nil
-	upstreamOpt *dns.OPT // may be nil
+	resp               *dns.Msg
+	respOpt            *dns.OPT // nil if clientOpt == nil
+	upstreamOpt        *dns.OPT // may be nil
+	forwardQueryOpt    *dns.OPT // actual upstream OPT when forward added ECS
+	forwardedECS       bool
+	echoedForwardECS   bool
+	invalidUpstreamECS bool
 
 	// lazy init.
 	kv        map[uint32]any
@@ -220,10 +225,107 @@ func (ctx *Context) ClientOpt() *dns.OPT {
 // If m is nil. It removes existing response.
 func (ctx *Context) SetResponse(m *dns.Msg) {
 	ctx.resp = m
+	ctx.clearForwardECSEcho()
+	ctx.forwardQueryOpt = nil
+	ctx.forwardedECS = false
+	ctx.invalidUpstreamECS = false
 	if m == nil {
 		ctx.upstreamOpt = nil
 	} else {
 		ctx.upstreamOpt = popOpt(m)
+	}
+}
+
+// SetForwardECS records the actual query OPT of the upstream that supplied
+// the selected response. The OPT belongs to that query and is immutable here.
+func (ctx *Context) SetForwardECS(opt *dns.OPT, forwarded bool) {
+	ctx.forwardQueryOpt = opt
+	ctx.forwardedECS = forwarded
+	if !ecs.ValidateResponse(opt, ctx.upstreamOpt) || (forwarded && !ecs.SameQuery(opt, ctx.clientOpt)) {
+		ctx.MarkInvalidUpstreamECS()
+	}
+	if forwarded && !ctx.invalidUpstreamECS {
+		ctx.echoForwardedECS()
+	}
+}
+
+// MarkInvalidUpstreamECS associates an ECS protocol error with the selected
+// response, so a later query or response OPT edit cannot make it cacheable.
+func (ctx *Context) MarkInvalidUpstreamECS() {
+	ctx.invalidUpstreamECS = true
+	ctx.clearForwardECSEcho()
+}
+
+func (ctx *Context) InvalidUpstreamECS() bool {
+	return ctx.invalidUpstreamECS
+}
+
+// ForwardECS returns response-associated ECS information for cache validation.
+func (ctx *Context) ForwardECS() (*dns.OPT, bool) {
+	return ctx.forwardQueryOpt, ctx.forwardedECS
+}
+
+// EchoedClientECS reports that a legacy ECS handler validated and echoed the
+// client ECS into this response. Cache layers use it to retain that provenance
+// even when the handler did not request permanent ForwardECS metadata.
+func (ctx *Context) EchoedClientECS() bool {
+	return ctx.echoedForwardECS
+}
+
+// EchoClientECS is shared by the older ECS-forwarding plugins. When the
+// instance uses per-upstream ECS, retain the actual forwarded prefix so a
+// cache placed before the plugin can reproduce the echo on a hit.
+func (ctx *Context) EchoClientECS(remember bool) {
+	if ctx.invalidUpstreamECS {
+		return
+	}
+	if ctx.forwardQueryOpt != nil {
+		// A downstream forward already recorded the winning query. Do not
+		// expose its preset or overwrite its response-associated metadata.
+		if ctx.forwardedECS {
+			ctx.echoForwardedECS()
+		}
+		return
+	}
+	response, valid := ecs.ValidatedResponse(ctx.clientOpt, ctx.upstreamOpt)
+	if !valid || response == nil {
+		return
+	}
+	if remember {
+		ctx.SetForwardECS(copyOpt(ctx.clientOpt), true)
+	} else {
+		ctx.echoForwardedECS()
+	}
+}
+
+func (ctx *Context) echoForwardedECS() {
+	if ctx.respOpt == nil {
+		return
+	}
+	option, valid := ecs.SingleOption(ctx.upstreamOpt)
+	existing, validExisting := ecs.SingleOption(ctx.respOpt)
+	if valid && option != nil && validExisting && existing == nil {
+		ctx.respOpt.Option = append(ctx.respOpt.Option, ecs.CloneSubnet(option))
+		ctx.echoedForwardECS = true
+	}
+}
+
+func (ctx *Context) clearForwardECSEcho() {
+	if !ctx.echoedForwardECS {
+		return
+	}
+	ctx.echoedForwardECS = false
+	removeECSOption(ctx.respOpt)
+}
+
+func removeECSOption(opt *dns.OPT) {
+	if opt != nil {
+		for i, option := range opt.Option {
+			if option.Option() == dns.EDNS0SUBNET {
+				opt.Option = append(opt.Option[:i], opt.Option[i+1:]...)
+				break
+			}
+		}
 	}
 }
 
@@ -259,6 +361,10 @@ func (ctx *Context) UpstreamOpt() *dns.OPT {
 // the upstream OPT extracted from the response.
 func (ctx *Context) SetUpstreamOpt(opt *dns.OPT) {
 	ctx.upstreamOpt = copyOpt(opt)
+	if ctx.forwardQueryOpt != nil {
+		ctx.clearForwardECSEcho()
+		ctx.SetForwardECS(ctx.forwardQueryOpt, ctx.forwardedECS)
+	}
 }
 
 // MarkCacheRefresh marks this Context as an internal cache refresh replay.
@@ -303,7 +409,7 @@ func (ctx *Context) CopyWithoutResponse() *Context {
 		startTime: ctx.startTime,
 
 		ServerMeta: serverMeta,
-		query:      ctx.query.Copy(),
+		query:      ecs.CopyQuery(ctx.query),
 		clientOpt:  copyOpt(ctx.clientOpt),
 
 		kv:        copyMap(ctx.kv),
@@ -315,6 +421,9 @@ func (ctx *Context) CopyWithoutResponse() *Context {
 	}
 	if ctx.respOpt != nil {
 		d.respOpt = copyOpt(ctx.respOpt)
+		if ctx.echoedForwardECS {
+			removeECSOption(d.respOpt)
+		}
 	}
 	return d
 }
@@ -328,16 +437,20 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 
 	d.ServerMeta = ctx.ServerMeta
 	d.ServerMeta.FastCacheHits = 0
-	d.query = ctx.query.Copy()
+	d.query = ecs.CopyQuery(ctx.query)
 	d.clientOpt = ctx.clientOpt
 
 	if ctx.resp != nil {
 		d.resp = ctx.resp.Copy()
+	} else {
+		d.resp = nil
 	}
-	if ctx.respOpt != nil {
-		d.respOpt = dns.Copy(ctx.respOpt).(*dns.OPT)
-	}
+	d.respOpt = copyOpt(ctx.respOpt)
 	d.upstreamOpt = ctx.upstreamOpt
+	d.forwardQueryOpt = ctx.forwardQueryOpt
+	d.forwardedECS = ctx.forwardedECS
+	d.echoedForwardECS = ctx.echoedForwardECS
+	d.invalidUpstreamECS = ctx.invalidUpstreamECS
 
 	d.kv = copyMap(ctx.kv)
 	d.marks = copyMap(ctx.marks)
@@ -487,10 +600,7 @@ func copyMap[K comparable, V any](m map[K]V) map[K]V {
 }
 
 func copyOpt(opt *dns.OPT) *dns.OPT {
-	if opt == nil {
-		return nil
-	}
-	return dns.Copy(opt).(*dns.OPT)
+	return ecs.CopyOPT(opt)
 }
 
 func addNewAndSwapOldOpt(m *dns.Msg) *dns.OPT {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
@@ -323,6 +324,37 @@ func TestFastHandlerPayloadOwnership(t *testing.T) {
 	}
 	if releases.Load() != 1 {
 		t.Fatalf("async response release count = %d, want 1", releases.Load())
+	}
+}
+
+func TestForwardECSBypassesQuestionOnlyFastCache(t *testing.T) {
+	fc, err := newFastCacheWithDeps(resolvedFastCacheMode{userspace: true, userspaceSize: 8}, zap.NewNop(), testFastCacheDeps(time.Unix(1000, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fc.Close()
+	m := coremain.NewTestMosdnsWithPlugins(nil)
+	m.RegisterForwardECS("resolver", []coremain.UpstreamOverrideConfig{{Enabled: true, ECS: &ecs.Args{Send: true}}})
+	response, q := testFastCacheResponse(t, 1, "ecs-fast-cache.example.", 60)
+	fc.store(response, false, 0)
+	query, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bypass := buildFastBypass(coremain.NewBP("test", m), fc, nil, true, false, nil)
+	if action, _, _, _, _ := bypass(len(query), query, netip.MustParseAddrPort("192.0.2.1:53000")); action != server.FastActionContinue {
+		t.Fatal("ECS query was answered by a pre-existing question-only entry")
+	}
+	newResponse, newQuery := testFastCacheResponse(t, 2, "ecs-fast-cache-new.example.", 60)
+	h := &fastHandler{manager: m, fc: fc, explicitUserspace: true, next: testHandlerFunc(func(context.Context, *dns.Msg, server.QueryMeta, func(*dns.Msg) (*[]byte, error)) *[]byte {
+		return &newResponse
+	})}
+	if h.Handle(context.Background(), newQuery, server.QueryMeta{}, nil) != &newResponse {
+		t.Fatal("response was not returned")
+	}
+	question, _ := fastQuestionWire(newResponse)
+	if fc.lookupLocal(calcFNV1a(question), question) != nil {
+		t.Fatal("ECS response was inserted into the question-only cache")
 	}
 }
 

@@ -24,8 +24,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/ecs"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
+	"github.com/miekg/dns"
 )
 
 const PluginType = "forward_edns0opt"
@@ -38,6 +41,7 @@ var _ sequence.RecursiveExecutable = (*forwarder)(nil)
 
 type forwarder struct {
 	forwardTypCodes map[uint32]struct{}
+	manager         *coremain.Mosdns
 }
 
 func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next sequence.ChainWalker) error {
@@ -45,7 +49,18 @@ func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next 
 	clientOpt := qCtx.ClientOpt()
 	if clientOpt != nil {
 		for _, o := range clientOpt.Option {
+			if o == nil {
+				continue
+			}
 			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok {
+				if o.Option() == dns.EDNS0SUBNET {
+					existing, valid := ecs.SingleOption(qOpt)
+					subnet, validClient := ecs.ValidatedQuery(clientOpt)
+					if valid && existing == nil && validClient && subnet != nil {
+						qOpt.Option = append(qOpt.Option, ecs.CloneSubnet(subnet))
+					}
+					continue
+				}
 				qOpt.Option = append(qOpt.Option, o)
 			}
 		}
@@ -60,7 +75,17 @@ func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next 
 	respOpt := qCtx.RespOpt()
 	if upstreamOpt != nil && respOpt != nil {
 		for _, o := range upstreamOpt.Option {
+			if o == nil {
+				continue
+			}
 			if _, ok := f.forwardTypCodes[uint32(o.Option())]; ok {
+				if o.Option() == dns.EDNS0SUBNET {
+					// Echo only an ECS that validates against the original client.
+					// This also covers an earlier plugin having copied the client
+					// ECS into QOpt before forward_edns0opt ran.
+					qCtx.EchoClientECS(f.manager != nil && f.manager.ForwardECSPolicy() != nil)
+					continue
+				}
 				respOpt.Option = append(respOpt.Option, o)
 			}
 		}
@@ -69,7 +94,7 @@ func (f *forwarder) Exec(ctx context.Context, qCtx *query_context.Context, next 
 }
 
 // Format: [DNS EDNS0 Option Code] ...
-func QuickSetup(_ sequence.BQ, numbers string) (any, error) {
+func QuickSetup(bq sequence.BQ, numbers string) (any, error) {
 	m := make(map[uint32]struct{})
 	for _, s := range strings.Fields(numbers) {
 		n, err := strconv.ParseUint(s, 10, 16)
@@ -78,5 +103,10 @@ func QuickSetup(_ sequence.BQ, numbers string) (any, error) {
 		}
 		m[uint32(n)] = struct{}{}
 	}
-	return &forwarder{forwardTypCodes: m}, nil
+	f := &forwarder{forwardTypCodes: m}
+	if _, ok := m[uint32(dns.EDNS0SUBNET)]; ok && bq != nil && bq.M() != nil {
+		f.manager = bq.M()
+		f.manager.RegisterECSForwarder()
+	}
+	return f, nil
 }

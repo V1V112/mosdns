@@ -14,6 +14,9 @@ message CachedEntry {
   int64 last_real_access_time = 7;
   uint32 consecutive_refresh_successes = 8;
   ActiveRefreshState active_refresh_state = 9;
+  bool added_ecs = 10;
+  bool forwarded_ecs = 11;
+  bytes sent_ecs = 12;
 }
 
 // ActiveRefreshState is optional so a reader can distinguish a current dump

@@ -3622,6 +3622,7 @@ renderReplacementsTable() {
             document.getElementById('cancel-upstream-modal')?.addEventListener('click', () => closeAndUnlock(modal));
             
             protocolSelect?.addEventListener('change', () => this.updateFormFields(protocolSelect.value));
+            form?.elements['ecs_enabled'].addEventListener('change', () => this.updateECSFields());
             
             form?.addEventListener('submit', (e) => {
                 e.preventDefault();
@@ -4214,6 +4215,12 @@ renderTable() {
                 protocolSelect.value = u.protocol || 'udp';
                 
                 form.elements['addr'].value = u.addr || '';
+                form.elements['ecs_enabled'].checked = u.ecs != null;
+                form.elements['ecs_forward'].checked = !!u.ecs?.forward;
+                form.elements['ecs_send'].checked = !!u.ecs?.send;
+                form.elements['ecs_preset'].value = u.ecs?.preset || '';
+                form.elements['ecs_mask4'].value = u.ecs?.mask4 ?? '';
+                form.elements['ecs_mask6'].value = u.ecs?.mask6 ?? '';
                 form.elements['dial_addr'].value = u.dial_addr || '';
                 form.elements['socks5'].value = u.socks5 || '';
                 form.elements['bootstrap'].value = u.bootstrap || '';
@@ -4248,7 +4255,16 @@ renderTable() {
             modal.showModal();
         },
 
+        updateECSFields() {
+            const form = document.getElementById('upstream-form');
+            const enabled = form.elements['ecs_enabled'].checked && form.elements['protocol'].value !== 'aliapi';
+            const fields = document.getElementById('upstream-ecs-fields');
+            fields.hidden = !enabled;
+            fields.querySelectorAll('input').forEach(input => input.disabled = !enabled);
+        },
+
         updateFormFields(protocol) {
+            this.updateECSFields();
             const groupDns = document.getElementById('group-dns');
             const groupAliapi = document.getElementById('group-aliapi');
             const show = (sel) => groupDns.querySelectorAll(sel).forEach(el => el.style.display = 'block');
@@ -4298,6 +4314,13 @@ async handleSave(formData) {
                 
                 // 1. DNS 通用字段 (非 AliAPI 时有效)
                 addr: (protocol !== 'aliapi') ? formData.get('addr') : '',
+                ecs: protocol !== 'aliapi' && formData.get('ecs_enabled') === 'on' ? {
+                    forward: formData.get('ecs_forward') === 'on',
+                    preset: formData.get('ecs_preset').trim(),
+                    send: formData.get('ecs_send') === 'on',
+                    mask4: Number(formData.get('ecs_mask4') || 0),
+                    mask6: Number(formData.get('ecs_mask6') || 0)
+                } : null,
                 dial_addr: (protocol !== 'aliapi') ? formData.get('dial_addr') : '',
                 idle_timeout: (protocol !== 'aliapi') ? (parseInt(formData.get('idle_timeout')) || 0) : 0,
                 upstream_query_timeout: (protocol !== 'aliapi') ? (parseInt(formData.get('upstream_query_timeout')) || 0) : 0,
